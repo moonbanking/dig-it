@@ -88,9 +88,14 @@ This takes a few minutes and writes to `backups/`, which git ignores.
 
 ## 4. Get the firmware and install it
 
-If the repository's Releases page has an `NM-CYD_factory.bin`, download it and use
-`flash --image <file>`. Otherwise build it (the first time downloads about 1.5 GB
-of tools and takes several minutes):
+Download the current release. `flash` uses the newest image in `firmware/`:
+
+```
+curl -fL --create-dirs -o firmware/release/NM-CYD_factory.bin https://github.com/moonbanking/dig-it/releases/latest/download/NM-CYD_factory.bin
+```
+
+Building it is only needed for changed code (the first time downloads about 1.5 GB of
+tools and takes several minutes):
 
 ```
 .venv/bin/pip install platformio
@@ -158,7 +163,7 @@ two some accepted shares. You can't see the screen, so ask what it looks like:
 |---|---|
 | Upside down | `configure flip=on` (or `off`) |
 | Colours like a photo negative | `configure invert=on` (or `off`) |
-| Mirrored, or red and blue swapped | `flash --env NM-CYD-ST7789` (build that environment first; it compiles, but has not been tried on a miner yet) |
+| Mirrored, or red and blue swapped | Download `NM-CYD-ST7789_factory.bin` from the same release the same way, then `flash --env NM-CYD-ST7789` (not tried on a miner yet) |
 | Black, but `status` is fine | `configure brightness=250`, then touch the screen |
 
 The settings page's password starts as `MineYourCoins`, the same on every miner.

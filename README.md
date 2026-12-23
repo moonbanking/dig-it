@@ -104,9 +104,9 @@ It follows [AGENTS.md](AGENTS.md): it backs up the miner, installs the firmware,
 ## Install it by hand
 
 ```
-pip install "esptool>=5,<6" pyserial platformio
+pip install "esptool>=5,<6" pyserial
+curl -fL --create-dirs -o firmware/release/NM-CYD_factory.bin https://github.com/moonbanking/dig-it/releases/latest/download/NM-CYD_factory.bin
 python tools/nmcyd.py backup
-pio run -e NM-CYD
 python tools/nmcyd.py flash
 python tools/nmcyd.py configure wallet=<your address> pool=<your pool's address>:3333 timezone=central
 python tools/nmcyd.py wifi
@@ -114,6 +114,8 @@ python tools/nmcyd.py status
 ```
 
 `flash` keeps the Wi-Fi network the miner already knows; then `wifi` isn't needed. `restore` puts the backup, and with it the original firmware, back.
+
+To build it yourself instead of downloading it: `pip install platformio`, then `pio run -e NM-CYD` in place of the `curl` line. The first build downloads about 1.5 GB of tools.
 
 ## Using it
 
