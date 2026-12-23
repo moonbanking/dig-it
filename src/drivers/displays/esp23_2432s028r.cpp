@@ -26,6 +26,9 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include "media/myFonts.h"
+#ifdef BRAND_LOGO
+#include "media/startupImages.h"
+#endif
 #include "version.h"
 #include "monitor.h"
 #include "mining.h"
@@ -263,10 +266,10 @@ static int textW(const char *s, unsigned size)
   return render.getTextWidth("%s", s);
 }
 
-// Miner's name (settings page): first word plain, the rest in the accent
-// colour; one word is all accent. Drawn as large as fits in maxW, from size
-// down to minSize, then cut. cx >= 0 centres it there, otherwise it starts at
-// x. Returns the width.
+// Miner's name (settings page): first word in the second accent colour (the
+// ring's start), the rest, or a single word, in the main one. Drawn as large as
+// fits in maxW, from size down to minSize, then cut. cx >= 0 centres it there,
+// otherwise it starts at x. Returns the width.
 static String minerName()
 {
   std::lock_guard<std::mutex> lock(g_settingsMutex); // the web server task writes it
@@ -296,7 +299,7 @@ static int drawName(TFT_eSPI &d, String name, int x, int cx, int y, int maxW, un
     if (cx >= 0)
       x = cx - w / 2;
     if (a.length())
-      text(d, a.c_str(), x, y, size, C_TEXT, C_BG);
+      text(d, a.c_str(), x, y, size, cAlt, C_BG);
     text(d, b.c_str(), x + wa, y, size, cAcc, C_BG);
     return w;
   }
@@ -970,21 +973,48 @@ static void paintClock(const ClockV &c)
 
 // ------------------------------------------------------ boot / setup pages --
 
+#ifdef BRAND_LOGO
+static void picture(int x, int y, int w, int h, const uint16_t *img)
+{
+  // through a sprite: pushImage() is not virtual either, see clearScreen()
+  if (!wBegin(w, h, C_BG))
+    return;
+  wgt.setSwapBytes(true);
+  wgt.pushImage(0, 0, w, h, img);
+  wgt.setSwapBytes(false);
+  wEnd(x, y);
+}
+#endif
+
 static void paintLoading(TFT_eSPI &d)
 {
   clearScreen(d);
   // full-circle segmented ring, gradient around it
+#ifdef BRAND_LOGO
+  const int cx = 160, cy = 76, r = 48, ri = 40, n = 24;
+#else
   const int cx = 160, cy = 92, r = 50, ri = 41, n = 24;
+#endif
   for (int i = 0; i < n; i++)
   {
     uint16_t c = mix565(cAlt, cAcc, (uint8_t)(i * 255 / (n - 1)));
     int a0 = i * 15;
     d.drawArc(cx, cy, r, ri, a0, a0 + 11, c, C_BG, true);
   }
+#ifdef BRAND_LOGO
+  picture(cx - SHOVEL_W / 2, cy - SHOVEL_H / 2, SHOVEL_W, SHOVEL_H, SHOVEL_IMG);
+  drawName(d, minerName(), 0, cx, 128, 300, 30, 14);
+  // "By" and the logo, centred together
+  const int wBy = textW("By", 14), gap = 7, yLogo = 206;
+  const int x0 = cx - (wBy + gap + MOON_BANKING_W) / 2;
+  text(d, "By", x0, yLogo + MOON_BANKING_H / 2 - 10, 14, C_DIM, C_BG);
+  picture(x0 + wBy + gap, yLogo, MOON_BANKING_W, MOON_BANKING_H, MOON_BANKING_IMG);
+#else
   text(d, "#", cx, cy - 27, 54, C_TEXT, C_BG, Align::TopCenter);
   drawName(d, minerName(), 0, cx, 152, 300, 30, 14);
   text(d, CURRENT_VERSION, cx, 196, 12, C_DIM, C_BG, Align::TopCenter);
   text(d, "STARTING UP", cx, 216, 9, C_DIM, C_BG, Align::TopCenter);
+#endif
 }
 
 static void paintSetup(TFT_eSPI &d)

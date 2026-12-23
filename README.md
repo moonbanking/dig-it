@@ -1,3 +1,7 @@
+<p align="center">
+<img src="images/nm-cyd/logo.png" width="300" alt="Dig It logo: a shovel inside a hash rate gauge">
+</p>
+
 # Dig It
 
 Solo Bitcoin mining at home, all the way down: **your own node, your own pool, and a tiny miner on your desk.**
