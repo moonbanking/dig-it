@@ -13,3 +13,9 @@ firmware/
 
 __pycache__/
 compile_commands.json
+
+# This fork: private or local, never to be published
+backups/
+*.local.json
+.toolchain/
+.venv/

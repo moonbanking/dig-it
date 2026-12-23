@@ -30,6 +30,17 @@
 //    and bus contention only ever stall the CPU, never the engine, so a
 //    delay that is long enough when nothing else runs is always long enough.
 //
+// 3. ("late" loop only.) The engine reads TEXT[i] about i+1 cycles after
+//    START, so header words 6 and 7 may follow START, at +3 and +6 cycles.
+//    Unlike everything else here that is a deadline, not a minimum: a CPU
+//    stall in just those few cycles makes that one hash wrong. Measured
+//    (tools/sha_bench/sweep_late.py): one nonce in 1000 to 4000 with an
+//    ordinarily busy core 0, for 2% more speed; up to a quarter of them only
+//    under back-to-back DPORT bursts on core 0, which the firmware doesn't
+//    do. A wrong hash is a wasted try, never a wrong share: candidates are
+//    recomputed in software, and pl_health() in mining.cpp goes back to the
+//    247-cycle loop if the errors ever eat up the gain.
+//
 // The delay constants are the measured thresholds under worst-case core-0
 // bus traffic (one over the quiet thresholds), with no cycles to spare: all
 // timing here is counted in clock cycles of one synchronous chip, and that
@@ -105,10 +116,12 @@
 //   pl2  LOAD -> first header store
 //   lpos header stores done before the digest word is sampled (1..7)
 //   wgap extra instructions between consecutive TEXT stores (rule 1: >= 1)
+//   late header words stored after START block 1 instead of before it (0..3):
+//        words 8-late..7, each before the engine gets to it (rule 3)
 //   chk  bench builds: sum every sampled digest word into ctx->chk
 // Registers: a2 TEXT base, a3 ctx, a4 nonce, a5 budget, a6 trigger const /
-// sampled digest word, a7 scratch, a8 zero.
-    .macro PL_MINE name, sect, p1, d2, p2, pl1, d3, p3, pl2, lpos, wgap, chk
+// sampled digest word, a7 scratch, a8 zero, a9..a11 header words 5..7 (late).
+    .macro PL_MINE name, sect, p1, d2, p2, pl1, d3, p3, pl2, lpos, wgap, late, chk
     .section \sect, "ax"
     .global \name
     .type   \name, @function
@@ -118,6 +131,9 @@
     l32i    a4, a3, CTX_NONCE
     l32i    a5, a3, CTX_BUDGET
     movi.n  a8, 0
+    l32i    a9, a3, 20
+    l32i    a10, a3, 24
+    l32i    a11, a3, 28
     ENGINE_SETTLE
     // cold start: TEXT[0..15] = header words 0..15
     COPY    0, 0, \wgap
@@ -168,18 +184,44 @@
     HDRW    2, \lpos, \wgap
     HDRW    3, \lpos, \wgap
     HDRW    4, \lpos, \wgap
+    .if \late < 3
     HDRW    5, \lpos, \wgap
+    .endif
+    .if \late < 2
     HDRW    6, \lpos, \wgap
+    .endif
+    .if \late < 1
     HDRW    7, \lpos, \wgap
+    .endif
     movi.n  a7, 1
     s32i    a7, a2, R_START     // ===== START block 1 (next nonce) =====
 
 .Lhead_\name:
     // ===== W1: decide about the nonce that just finished... =====
+    // The late header words, three cycles apart. (A nonce that got here by the
+    // cold start has them already; storing them again changes nothing.)
     .if \chk
     l32i    a7, a3, CTX_CHK
+    nop.n
+    .elseif \late
+    NOPS    2
+    .endif
+    .if \late == 3
+    s32i.n  a9, a2, 20
+    NOPS    2
+    .endif
+    .if \late >= 2
+    s32i.n  a10, a2, 24
+    NOPS    2
+    .endif
+    .if \late >= 1
+    s32i.n  a11, a2, 28
+    .endif
+    .if \chk
     add.n   a7, a7, a6
     s32i    a7, a3, CTX_CHK
+    .elseif \late
+    NOPS    2                   // same timing as the bench build
     .else
     NOPS    5                   // same timing as the bench build (measured)
     .endif
@@ -242,13 +284,18 @@
     // Measured thresholds (quiet / worst-case core-0 bus traffic):
     //   p1 3/4, p2 39/40, pl1 9/10, p3 26/27, pl2 9/10, d2 12, d3 8.
     // 247 cycles per nonce.
-    PL_MINE pipelined_hw_mine_classic_v2,        .iram1.plmine2,   4, 16, 40, 10, 14, 27, 10, 2, 1, 0
+    PL_MINE pipelined_hw_mine_classic_v2,        .iram1.plmine2,   4, 16, 40, 10, 14, 27, 10, 2, 1, 0, 0
+#ifdef HW_SHA_LATE
+    // The same with the last two header words stored just after START (rule 3):
+    // 242 cycles per nonce.
+    PL_MINE pipelined_hw_mine_classic_v2_late,   .iram1.plmine2l,  2, 16, 40, 10, 14, 27, 10, 2, 1, 2, 0
+#endif
     // The same with 2 and with 14 more cycles on every trigger delay (257 and
     // 317 cycles per nonce): the fallbacks if the power-on self-test of the
     // fast one fails, or its candidates stop being confirmed by software
     // (see pl_selftest and pl_health in mining.cpp).
-    PL_MINE pipelined_hw_mine_classic_v2_margin, .iram1.plmine2m,  6, 16, 42, 12, 14, 29, 12, 2, 1, 0
-    PL_MINE pipelined_hw_mine_classic_v2_wide,   .iram1.plmine2w, 18, 16, 54, 24, 14, 41, 24, 2, 1, 0
+    PL_MINE pipelined_hw_mine_classic_v2_margin, .iram1.plmine2m,  6, 16, 42, 12, 14, 29, 12, 2, 1, 0, 0
+    PL_MINE pipelined_hw_mine_classic_v2_wide,   .iram1.plmine2w, 18, 16, 54, 24, 14, 41, 24, 2, 1, 0, 0
 
 #if defined(SHA_BENCH) && SHA_BENCH == 2
 #include "sha_bench_variants.inc"

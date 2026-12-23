@@ -1,3 +1,53 @@
+# Dig It
+
+Firmware for the **NMMiner NM-CYD**, a 2.8" touch screen Bitcoin "lottery" miner with an ESP32. You set it up over the USB cable, by hand or with an AI assistant.
+
+Based on [NerdMiner Modded](https://github.com/HenrysCat/NerdMiner-Modded) by HenrysCat, itself a fork of [NerdMiner_v2](https://github.com/BitMaker-hub/NerdMiner_v2) by BitMaker-hub, with their full history. Most of the work, the fast mining loop included, is theirs.
+
+<p>
+<img src="images/nm-cyd/main.png" width="400" alt="Main screen: hash rate, Bitcoin price, block height, fee, minutes since the last block and mining counters">
+<img src="images/nm-cyd/clock.png" width="400" alt="Clock screen: 12-hour clock with the date written out">
+</p>
+
+*(Sample values.)*
+
+- Mining and market data on one screen, with the minutes since the network's last block, and a clock screen
+- Your own name at the top left
+- 12-hour clock, date as "Wednesday, Dec. 23, 2026", US time zones with automatic daylight saving
+- Price and fee every 30 seconds without pausing the miner: about 1,013 KH/s sustained, measured on an NM-CYD
+- Your wallet address goes to your pool and nowhere else
+- **Set up over the USB cable**: no joining the miner's Wi-Fi, no web page. Later changes also work over your network, while it mines
+
+At this speed it will almost certainly never find a block. If it does, a solo pool pays the reward to your own address.
+
+## Install it with an AI assistant
+
+```
+git clone https://github.com/moonbanking/dig-it
+```
+
+Plug the miner into your computer, open the `dig-it` folder in Claude Code (or another assistant that can run commands) and say:
+
+> Install this firmware on my miner and set it up.
+
+It follows [AGENTS.md](AGENTS.md): it backs up the miner, installs the firmware, asks for your Bitcoin address and pool, and checks that it is mining. Your Wi-Fi password stays between you and the miner. The steps work just as well by hand:
+
+```
+pip install "esptool>=5,<6" pyserial platformio
+python tools/nmcyd.py backup
+pio run -e NM-CYD
+python tools/nmcyd.py flash
+python tools/nmcyd.py configure wallet=<your address> pool=public-pool.io:3333 timezone=central
+python tools/nmcyd.py wifi
+python tools/nmcyd.py status
+```
+
+Later, from any computer on your network: `python tools/nmcyd.py configure --host <miner's address> name="Lucky"`.
+
+---
+
+*Everything below is the README of NerdMiner Modded. It covers the other boards and the web pages, and also applies here unless it says otherwise above. Its web flashers install that project's firmware, not this one.*
+
 # NerdMiner Modded
 
 **A modded fork of the NerdMiner v2**

@@ -18,10 +18,14 @@
 #define DEFAULT_POOLPORT	3333
 #ifdef AUTO_DST_EU
 #define DEFAULT_TIMEZONE	1	// winter offset, summer time added automatically
+#elif defined(AUTO_DST_US)
+#define DEFAULT_TIMEZONE	-6	// US Central standard time, daylight time added automatically
 #else
 #define DEFAULT_TIMEZONE	2
 #endif
 #define DEFAULT_SAVESTATS	false
+#define DEFAULT_MINERNAME	"Dig It"	// 2.8" CYD (Pulse theme): name at the top left
+#define MINERNAME_MAX	16
 #define DEFAULT_INVERTCOLORS	false
 #define DEFAULT_BRIGHTNESS	250
 #define DEFAULT_FLIPDISPLAY	false
@@ -64,6 +68,7 @@
 #define JSON_SPIFFS_KEY_STATS2NV	"saveStatsToNVS"
 #define JSON_SPIFFS_KEY_INVCOLOR	"invertColors"
 #define JSON_SPIFFS_KEY_BRIGHTNESS	"Brightness"
+#define JSON_SPIFFS_KEY_MINERNAME	"minerName"
 #define JSON_SPIFFS_KEY_FLIPDISPLAY	"flipDisplay"
 #define JSON_SPIFFS_KEY_CURRENCY	"currency"
 #define JSON_SPIFFS_KEY_STATUSLED	"statusLed"
@@ -102,6 +107,7 @@ struct TSettings
 	int BackupPoolPort{ DEFAULT_POOLPORT };
 	char BackupPoolPassword[80]{ DEFAULT_POOLPASS };
 	int Timezone{ DEFAULT_TIMEZONE };
+	String MinerName{ DEFAULT_MINERNAME };
 	bool saveStats{ DEFAULT_SAVESTATS };
 	bool invertColors{ DEFAULT_INVERTCOLORS };
 	int Brightness{ DEFAULT_BRIGHTNESS };

@@ -23,6 +23,8 @@
 #endif
 
 //API Block height
+#define getBlockAPI "https://mempool.space/api/block/" // +hash
+#define getSpotAPI "https://api.coinbase.com/v2/prices/BTC-" // +CUR/spot
 #define getHeightAPI "https://mempool.space/api/blocks/tip/height"
 #ifndef UPDATE_Height_min // a board can stretch it from platformio.ini
 #define UPDATE_Height_min 2
@@ -140,8 +142,19 @@ void setup_monitor(void);
 
 mining_data getMiningData(unsigned long mElapsed);
 clock_data getClockData(unsigned long mElapsed);
-coin_data getCoinData(unsigned long mElapsed);
+coin_data getCoinData(unsigned long mElapsed, bool withHashRate = true); // false: the caller samples it itself (once a tick)
 pool_data getPoolData(void);
+#ifdef FAST_FETCH_s
+uint32_t fetchesOk(void); // price and fee fetches since boot, for /api/status
+uint32_t fetchesFailed(void);
+uint32_t monitorStackFree(void); // smallest ever, bytes
+#endif
+#ifdef TIP_FROM_POOL
+// Newest block of the chain, from the pool's jobs. firstJob: the first one
+// since connecting, when the block may have been found long before.
+void notePoolTip(const char *coinb1, const char *prevHash, bool firstJob); // stratum task
+int lastBlockMinutes(void); // since the newest block was found, -1 = not known; monitor task
+#endif
 
 clock_data_t getClockData_t(unsigned long mElapsed);
 String getPoolAPIUrl(void);

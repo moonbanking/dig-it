@@ -15,6 +15,7 @@
 #include "drivers/devices/device.h"
 #include "currency.h"
 #include "timeutil.h"
+#include "poolTip.h"
 #ifdef M5STICK_C_PLUS2
 #include "m5stickPlus2Hw.h"
 #endif
@@ -80,7 +81,7 @@ void setup_monitor(void){
     timeClient.setTimeOffset(3600 * s_appliedTimezone);
 
     Serial.println("TimeClient setup done");
-#ifdef SCREEN_WORKERS_ENABLE
+#if defined(SCREEN_WORKERS_ENABLE) && !defined(NO_POOL_STATS_API)
     Serial.println("poolAPIUrl: " + getPoolAPIUrl());
 #endif
 }
@@ -113,10 +114,114 @@ static bool fetchDue(unsigned long lastOk, unsigned long &lastTry, unsigned long
 static unsigned long mGlobalTry = 0;
 static unsigned long mHeightTry = 0;
 static unsigned long mBTCTry = 0;
+unsigned long mBTCUpdate = 0;
+
+#ifdef FAST_FETCH_s
+// Price and fees every FAST_FETCH_s seconds (needs HW_SHA_OWNED: a fetch must
+// not pause the miner). After a failure a minute's wait; when the service says
+// it is too often (429) or refuses (403), a quarter of an hour.
+static unsigned long s_btcWait = 0, s_feeWait = 0;
+static unsigned long mFeeTry = 0;
+static volatile uint32_t s_fetchOk = 0, s_fetchFailed = 0, s_stackFree = 0;
+uint32_t fetchesOk(void) { return s_fetchOk; }
+uint32_t fetchesFailed(void) { return s_fetchFailed; }
+uint32_t monitorStackFree(void) { return s_stackFree; }
+
+// A fetch keeps core 0 busy for about two seconds (TLS in software). At the
+// monitor's own priority that kept the stratum task from topping up the HW
+// miner's queue, which holds about one second of work: it then stood idle for
+// a second or so in every round of fetches (-30 KH/s). Below the stratum task
+// and the web page's, above the SW miner.
+struct FetchPriority
+{
+    const UBaseType_t before = uxTaskPriorityGet(NULL);
+    FetchPriority() { vTaskPrioritySet(NULL, 2); }
+    ~FetchPriority() { vTaskPrioritySet(NULL, before); }
+};
+
+static bool fastDue(unsigned long &lastTry, unsigned long wait)
+{
+    if (WiFi.status() != WL_CONNECTED) return false;
+    const unsigned long now = millis();
+    if (lastTry != 0 && now - lastTry < wait) return false;
+    lastTry = now | 1; // 0 means never
+    return true;
+}
+
+static unsigned long fastWait(int httpCode)
+{
+    s_stackFree = uxTaskGetStackHighWaterMark(NULL);
+    if (httpCode == HTTP_CODE_OK) { s_fetchOk++; return FAST_FETCH_s * 1000UL; }
+    s_fetchFailed++;
+    Serial.printf("Fetch failed: %d\n", httpCode);
+    return httpCode == 429 || httpCode == 403 ? 15 * 60000UL : FETCH_RETRY_ms;
+}
+
+static void updateFees(void)
+{
+    if (!fastDue(mFeeTry, s_feeWait)) return;
+    FetchPriority low;
+    HTTPClient http;
+    http.setConnectTimeout(FETCH_TIMEOUT_ms);
+    http.setTimeout(FETCH_TIMEOUT_ms);
+    int httpCode = 0;
+    try {
+        http.begin(getFees);
+        httpCode = http.GET();
+        if (httpCode == HTTP_CODE_OK) {
+            StaticJsonDocument<512> doc;
+            deserializeJson(doc, http.getString());
+            if (doc.containsKey("halfHourFee")) gData.halfHourFee = doc["halfHourFee"].as<int>();
+        }
+        http.end();
+    } catch(...) {
+        http.end();
+    }
+    s_feeWait = fastWait(httpCode);
+}
+
+// Spot price from Coinbase: changes all the time (CoinGecko's free API only
+// about once a minute) and needs no key.
+static void updateSpotPrice(const char *code)
+{
+    if (!fastDue(mBTCTry, s_btcWait)) return;
+    FetchPriority low;
+    String cur = code;
+    cur.toUpperCase();
+    const String url = String(getSpotAPI) + cur + "/spot";
+    HTTPClient http;
+    http.setConnectTimeout(FETCH_TIMEOUT_ms);
+    http.setTimeout(FETCH_TIMEOUT_ms);
+    int httpCode = 0;
+    try {
+        http.begin(url);
+        httpCode = http.GET();
+        if (httpCode == HTTP_CODE_OK) {
+            StaticJsonDocument<256> doc;
+            deserializeJson(doc, http.getString());
+            const double amount = atof(doc["data"]["amount"] | "0");
+            if (amount > 0) {
+                bitcoin_price = (unsigned int)(amount + 0.5);
+                mBTCUpdate = millis() | 1;
+            }
+        }
+        http.end();
+    } catch(...) {
+        http.end();
+    }
+    s_btcWait = fastWait(httpCode);
+}
+#endif
 
 void updateGlobalData(void){
+#ifdef FAST_FETCH_s
+    updateFees();
+#endif
     
     if(fetchDue(mGlobalUpdate, mGlobalTry, UPDATE_Global_min * 60 * 1000)){
+#ifdef FAST_FETCH_s
+        FetchPriority low;
+#endif
             
         //Make first API call to get global hash and current difficulty
         HTTPClient http;
@@ -147,6 +252,7 @@ void updateGlobalData(void){
         http.end();
 
       
+#ifndef FAST_FETCH_s // otherwise updateFees()
         //Make third API call to get fees
         http.begin(getFees);
         { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = http.GET(); }
@@ -170,6 +276,7 @@ void updateGlobalData(void){
         }
         
         http.end();
+#endif
         } catch(...) {
           Serial.println("Global data HTTP error caught");
           http.end();
@@ -180,7 +287,83 @@ void updateGlobalData(void){
 unsigned long mHeightUpdate = 0;
 static volatile uint32_t s_blockHeight = 0; // numeric copy, safe to read from any task
 
+#ifdef TIP_FROM_POOL
+static std::mutex s_tipMutex;       // written by the stratum task, read by the monitor task
+static char s_tipHash[65] = "";     // "" = no job yet
+static uint32_t s_tipHeight = 0;    // 0 = not in the job
+static uint32_t s_tipFoundMs = 0;   // millis() when it was found...
+static bool s_tipFoundKnown = false; // ...once known
+
+void notePoolTip(const char *coinb1, const char *prevHash, bool firstJob)
+{
+    if (strlen(prevHash) != 64) return;
+    char hash[65];
+    pt_blockHash(prevHash, hash);
+    const uint32_t height = pt_tipHeight(coinb1);
+    std::lock_guard<std::mutex> lock(s_tipMutex);
+    if (strcmp(hash, s_tipHash) == 0) return; // new transactions only, same block
+    strcpy(s_tipHash, hash);
+    s_tipHeight = height;
+    s_tipFoundMs = millis(); // the pool sends a job as soon as a block arrives
+    s_tipFoundKnown = !firstJob;
+}
+
+int lastBlockMinutes(void)
+{
+    char hash[65];
+    {
+        std::lock_guard<std::mutex> lock(s_tipMutex);
+        if (s_tipFoundKnown) return (millis() - s_tipFoundMs) / 60000;
+        strcpy(hash, s_tipHash);
+    }
+    // Just connected: ask once when that block was found
+    static unsigned long lastTry = 0;
+    time_t utc;
+    if (!hash[0] || !getUtcTime(utc) || !fetchDue(0, lastTry, 0)) return -1;
+    HTTPClient http;
+    http.setTimeout(FETCH_TIMEOUT_ms);
+    try {
+        http.begin(String(getBlockAPI) + hash);
+        int httpCode;
+        { HW_SHA_REQUEST(); std::lock_guard<std::mutex> shaLock(g_hwShaMutex); httpCode = http.GET(); }
+        if (httpCode == HTTP_CODE_OK) {
+            StaticJsonDocument<64> filter;
+            filter["timestamp"] = true;
+            StaticJsonDocument<128> doc;
+            deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter));
+            const uint32_t found = doc["timestamp"] | 0;
+            if (found && getUtcTime(utc)) {
+                const uint32_t age = utc > (time_t)found ? utc - found : 0; // miners' clocks may run ahead
+                std::lock_guard<std::mutex> lock(s_tipMutex);
+                if (!s_tipFoundKnown && strcmp(hash, s_tipHash) == 0) {
+                    s_tipFoundMs = millis() - age * 1000;
+                    s_tipFoundKnown = true;
+                }
+            }
+        }
+        http.end();
+    } catch(...) {
+        Serial.println("Block time HTTP error caught");
+        http.end();
+    }
+    std::lock_guard<std::mutex> lock(s_tipMutex);
+    return s_tipFoundKnown ? (int)((millis() - s_tipFoundMs) / 60000) : -1;
+}
+#endif
+
 String getBlockHeight(void){
+#ifdef TIP_FROM_POOL
+    // The pool's jobs carry it: always current, nothing to fetch.
+    if (getMinerStatus().subscribed) {
+        std::lock_guard<std::mutex> lock(s_tipMutex);
+        if (s_tipHeight) {
+            s_blockHeight = s_tipHeight;
+            current_block = String(s_tipHeight);
+            mHeightUpdate = millis() | 1; // never 0: that means not known
+            return current_block;
+        }
+    }
+#endif
     
     if(fetchDue(mHeightUpdate, mHeightTry, UPDATE_Height_min * 60 * 1000)){
             
@@ -210,12 +393,14 @@ String getBlockHeight(void){
   return current_block;
 }
 
-unsigned long mBTCUpdate = 0;
 
 String getBTCprice(void){
     const CurrencyInfo &cur = currencyFor(Settings.Currency);
     static char price_buffer[24];
 
+#ifdef FAST_FETCH_s
+    updateSpotPrice(cur.code);
+#else
     if(fetchDue(mBTCUpdate, mBTCTry, UPDATE_BTC_min * 60 * 1000)){
 
         HTTPClient http;
@@ -247,6 +432,7 @@ String getBTCprice(void){
           http.end();
         }
     }  
+#endif
   
   snprintf(price_buffer, sizeof(price_buffer), "%s%u", cur.prefix, bitcoin_price);
   return String(price_buffer);
@@ -265,6 +451,7 @@ unsigned long mPoolUpdate = 0;
 //  - AUTO_DST_EU: Settings.Timezone is the winter offset (1 for France) and
 //    the EU summer-time hour is added on top, so the clock changes by itself
 //    on the last Sundays of March and October.
+//  - AUTO_DST_US: the same with the US rules (-6 for Central).
 //  - M5StickC Plus2: until the first NTP answer the time comes from the
 //    on-board BM8563 RTC (kept in UTC, written after every NTP sync), so the
 //    clock is right as soon as the stick is switched on, even without WiFi.
@@ -315,11 +502,13 @@ static bool utcNow(int64_t &utc, bool seedRtc = true)
   return false;
 }
 
-// Summer-time offset in seconds for a UTC time (0 without AUTO_DST_EU)
+// Summer-time offset in seconds for a UTC time (0 without AUTO_DST_EU / _US)
 static long dstOffsetAt(int64_t utc)
 {
 #ifdef AUTO_DST_EU
   return tu_euSummerTime(utc) ? 3600 : 0;
+#elif defined(AUTO_DST_US)
+  return tu_usDaylightTime(utc, s_appliedTimezone) ? 3600 : 0;
 #else
   (void)utc;
   return 0;
@@ -430,8 +619,15 @@ String getTime(void){
   unsigned long currentHours, currentMinutes, currentSeconds;
   getTime(&currentHours, &currentMinutes, &currentSeconds);
 
+#ifdef CLOCK_12H
+  currentHours = tu_hour12(currentHours);
+#endif
   char LocalHour[24];
+#ifdef CLOCK_12H
+  snprintf(LocalHour, sizeof(LocalHour), "%lu:%02lu", currentHours, currentMinutes);
+#else
   snprintf(LocalHour, sizeof(LocalHour), "%02lu:%02lu", currentHours, currentMinutes);
+#endif
   
   String mystring(LocalHour);
   return LocalHour;
@@ -563,7 +759,7 @@ clock_data_t getClockData_t(unsigned long mElapsed)
   return data;
 }
 
-coin_data getCoinData(unsigned long mElapsed)
+coin_data getCoinData(unsigned long mElapsed, bool withHashRate)
 {
   coin_data data;
 
@@ -571,7 +767,8 @@ coin_data getCoinData(unsigned long mElapsed)
 
   data.completedShares = shares;
   data.totalKHashes = String((unsigned long long)totalKHashes);
-  data.currentHashRate = getCurrentHashRate(mElapsed);
+  if (withHashRate)
+    data.currentHashRate = getCurrentHashRate(mElapsed);
   data.btcPrice = getBTCprice();
   data.currentTime = getTime();
 #ifdef SCREEN_FEES_ENABLE
@@ -767,6 +964,11 @@ String getPoolAPIUrl(void) {
 }
 
 pool_data getPoolData(void){
+#ifdef NO_POOL_STATS_API
+    // Own pool: never send the wallet address to a public pool's stats API
+    // (an unknown pool falls back to public-pool.io below).
+    return pData;
+#endif
     //pool_data pData;    
     if((mPoolUpdate == 0) || (millis() - mPoolUpdate > UPDATE_POOL_min * 60 * 1000)){      
         if (WiFi.status() != WL_CONNECTED) return pData;

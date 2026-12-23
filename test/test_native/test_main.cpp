@@ -12,6 +12,7 @@
 #include "SPIFFS.h"
 #define DEVKITV1 // any board: nvMemory.h includes the board header (see sources.cpp)
 #include "drivers/storage/nvMemory.h"
+#include "settingsMerge.h"
 
 void setUp() {}
 void tearDown() {}
@@ -434,6 +435,70 @@ static void test_config_delete_removes_both()
   TEST_ASSERT_FALSE(fresh.loadConfig(&t));
 }
 
+// ------------------------------------------------ settings changed over USB --
+
+static String merge(const char *json, TSettings &s)
+{
+  DynamicJsonDocument in(2048);
+  TEST_ASSERT_FALSE(deserializeJson(in, json));
+  return mergeSettings(in.as<JsonObjectConst>(), &s);
+}
+
+static void test_merge_changes_only_what_is_given()
+{
+  TSettings s = sampleSettings("bc1qfirst");
+  TEST_ASSERT_EQUAL_STRING("", merge("{\"btcString\":\"bc1qsecond\",\"portNumber\":3333,\"minerName\":\"  My   Miner \","
+                                     "\"flipDisplay\":true,\"latitude\":41.5,\"longitude\":-93,\"gmtZone\":-6}", s).c_str());
+  TEST_ASSERT_EQUAL_STRING("bc1qsecond", s.BtcWallet);
+  TEST_ASSERT_EQUAL_INT(3333, s.PoolPort);
+  TEST_ASSERT_EQUAL_STRING("My Miner", s.MinerName.c_str());
+  TEST_ASSERT_TRUE(s.flipDisplay);
+  TEST_ASSERT_EQUAL_FLOAT(41.5f, s.Latitude);
+  TEST_ASSERT_EQUAL_FLOAT(-93.0f, s.Longitude);
+  TEST_ASSERT_EQUAL_INT(-6, s.Timezone);
+  // the rest as it was
+  TEST_ASSERT_EQUAL_STRING(sampleSettings("").PoolAddress.c_str(), s.PoolAddress.c_str());
+  TEST_ASSERT_EQUAL_STRING("d=0.001,it's", s.PoolPassword);
+  TEST_ASSERT_EQUAL_STRING("web'pass", s.WebPassword.c_str());
+  TEST_ASSERT_TRUE(s.saveStats);
+}
+
+static void test_merge_is_all_or_nothing()
+{
+  const char *bad[] = {
+      "{\"portNumber\":3333,\"noSuchSetting\":1}", "{\"portNumber\":0}",       "{\"portNumber\":70000}",
+      "{\"portNumber\":\"3333\"}",                  "{\"portNumber\":33.5}",    "{\"flipDisplay\":1}",
+      "{\"gmtZone\":15}",                           "{\"latitude\":91}",        "{\"btcString\":\"\"}",
+      "{\"btcString\":null}",                       "{\"currency\":\"dollar\"}", "{\"webPassword\":\"\"}",
+      "{\"minerName\":\"seventeen letters\"}"};
+  for (const char *json : bad)
+  {
+    TSettings s = sampleSettings("bc1qfirst");
+    TEST_ASSERT_FALSE_MESSAGE(merge(json, s).isEmpty(), json);
+    TEST_ASSERT_EQUAL_INT(4333, s.PoolPort);
+    TEST_ASSERT_EQUAL_STRING("bc1qfirst", s.BtcWallet);
+    TEST_ASSERT_FALSE(s.flipDisplay);
+  }
+}
+
+static void test_masked_passwords_round_trip()
+{
+  // what GET returns can be sent back: the hidden passwords stay the saved ones
+  TSettings s = sampleSettings("bc1qfirst");
+  DynamicJsonDocument json(3072);
+  settingsToJson(&s, json);
+  maskPasswords(json);
+  std::string text;
+  serializeJson(json, text);
+  TEST_ASSERT_TRUE(text.find("web'pass") == std::string::npos);
+  TEST_ASSERT_TRUE(text.find("mq-secret") == std::string::npos);
+  TEST_ASSERT_TRUE(text.find("it's") == std::string::npos);
+  TEST_ASSERT_EQUAL_STRING("", mergeSettings(json.as<JsonObjectConst>(), &s).c_str());
+  TEST_ASSERT_EQUAL_STRING("web'pass", s.WebPassword.c_str());
+  TEST_ASSERT_EQUAL_STRING("mq-secret", s.MqttPass.c_str());
+  TEST_ASSERT_EQUAL_STRING("d=0.001,it's", s.PoolPassword);
+}
+
 int main(int, char **)
 {
   UNITY_BEGIN();
@@ -461,5 +526,8 @@ int main(int, char **)
   RUN_TEST(test_config_power_cut_while_writing_keeps_old);
   RUN_TEST(test_config_power_cut_before_rename_keeps_new);
   RUN_TEST(test_config_delete_removes_both);
+  RUN_TEST(test_merge_changes_only_what_is_given);
+  RUN_TEST(test_merge_is_all_or_nothing);
+  RUN_TEST(test_masked_passwords_round_trip);
   return UNITY_END();
 }

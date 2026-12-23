@@ -10,6 +10,7 @@
 #include "mbedtls/md.h"
 #include "wManager.h"
 #include "webConfig.h"
+#include "serialConfig.h"
 #include "mqttPublisher.h"
 #include "mining.h"
 #include "monitor.h"
@@ -112,6 +113,9 @@ void setup()
 #ifdef MONITOR_SPEED
     Serial.begin(MONITOR_SPEED);
 #else
+#ifdef SERIAL_CONFIG
+    Serial.setRxBufferSize(SERIAL_CONFIG_RXBUF); // a whole command line; before begin()
+#endif
     Serial.begin(115200);
 #endif //MONITOR_SPEED
 
@@ -197,6 +201,9 @@ void setup()
 
   /******** INIT WIFI ************/
   init_WifiManager();
+#ifdef SERIAL_CONFIG
+  serialConfigSetupEnd(); // from here on loop() reads the commands
+#endif
 
   /******** CREATE TASK TO PRINT SCREEN *****/
   //tft.pushImage(0, 0, MinerWidth, MinerHeight, MinerScreen);
@@ -341,6 +348,9 @@ void loop() {
   wifiManagerProcess(); // avoid delays() in loop when non-blocking and other long running code
   webConfigProcess();
   mqttProcess();
+#ifdef SERIAL_CONFIG
+  serialConfigProcess();
+#endif
 
   vTaskDelay(50 / portTICK_PERIOD_MS);
 }

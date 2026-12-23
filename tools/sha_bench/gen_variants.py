@@ -18,7 +18,7 @@ each delay at its measured threshold, and everything one cycle below it.
 import os
 import sys
 
-ORDER = ["p1", "d2", "p2", "pl1", "d3", "p3", "pl2", "lpos", "wgap"]
+ORDER = ["p1", "d2", "p2", "pl1", "d3", "p3", "pl2", "lpos", "wgap", "late"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "..", "src")
 
@@ -48,7 +48,7 @@ def main():
     for i, (_tag, _x, v) in enumerate(variants):
         name = "plb_%d" % i
         sect = (".iram1.%s" if v.get("iram") else ".text.%s") % name
-        args = ", ".join(str(v[k]) for k in ORDER)
+        args = ", ".join(str(v.get(k, 0)) for k in ORDER)
         inc.append("    PL_MINE %s, %s, %s, %d" % (name, sect, args, v.get("chk", 1)))
         decl.append('extern "C" uint32_t %s(volatile uint32_t *, pl_ctx_t *);' % name)
         tab.append("    {%s}," % name)

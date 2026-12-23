@@ -17,18 +17,24 @@ nvMemory::nvMemory() : Initialized_(false){};
 // the default address).
 #define JSON_CONFIG_TMP JSON_CONFIG_FILE ".tmp"
 
-// The config as JSON on the serial log, without the passwords in it.
-static void printConfig(const JsonDocument &json)
+// Passwords in the config JSON replaced by "***" (an empty one stays empty).
+void maskPasswords(JsonDocument &copy)
 {
-    DynamicJsonDocument copy(json.memoryUsage() + 512);
-    copy.set(json);
     for (const char *key : {JSON_SPIFFS_KEY_POOLPASS, JSON_SPIFFS_KEY_BACKUPPOOLPASS, JSON_SPIFFS_KEY_WEBPASSWORD,
                             JSON_SPIFFS_KEY_MQTTPASS})
     {
         const char *v = copy[key].as<const char *>();
         if (v && *v)
-            copy[key] = "***";
+            copy[key] = SETTING_MASKED;
     }
+}
+
+// The config as JSON on the serial log, without the passwords in it.
+static void printConfig(const JsonDocument &json)
+{
+    DynamicJsonDocument copy(json.memoryUsage() + 512);
+    copy.set(json);
+    maskPasswords(copy);
     serializeJsonPretty(copy, Serial);
     Serial.print('\n');
 }
@@ -38,6 +44,105 @@ nvMemory::~nvMemory()
     if (Initialized_)
         SPIFFS.end();
 };
+
+/// @brief The settings as the JSON of the config file.
+void settingsToJson(TSettings* Settings, JsonDocument &json)
+{
+    json[JSON_SPIFFS_KEY_POOLURL] = Settings->PoolAddress;
+    json[JSON_SPIFFS_KEY_POOLPORT] = Settings->PoolPort;
+    json[JSON_SPIFFS_KEY_POOLPASS] = Settings->PoolPassword;
+    json[JSON_SPIFFS_KEY_WALLETID] = Settings->BtcWallet;
+    json[JSON_SPIFFS_KEY_BACKUPPOOLURL] = Settings->BackupPoolAddress;
+    json[JSON_SPIFFS_KEY_BACKUPPOOLPORT] = Settings->BackupPoolPort;
+    json[JSON_SPIFFS_KEY_BACKUPPOOLPASS] = Settings->BackupPoolPassword;
+    json[JSON_SPIFFS_KEY_WEBPASSWORD] = Settings->WebPassword;
+    json[JSON_SPIFFS_KEY_MQTTENABLED] = Settings->MqttEnabled;
+    json[JSON_SPIFFS_KEY_MQTTHOST] = Settings->MqttHost;
+    json[JSON_SPIFFS_KEY_MQTTPORT] = Settings->MqttPort;
+    json[JSON_SPIFFS_KEY_MQTTUSER] = Settings->MqttUser;
+    json[JSON_SPIFFS_KEY_MQTTPASS] = Settings->MqttPass;
+    json[JSON_SPIFFS_KEY_MQTTTOPIC] = Settings->MqttTopic;
+    json[JSON_SPIFFS_KEY_TIMEZONE] = Settings->Timezone;
+    json[JSON_SPIFFS_KEY_STATS2NV] = Settings->saveStats;
+    json[JSON_SPIFFS_KEY_MINERNAME] = Settings->MinerName;
+    json[JSON_SPIFFS_KEY_INVCOLOR] = Settings->invertColors;
+    json[JSON_SPIFFS_KEY_BRIGHTNESS] = Settings->Brightness;
+    json[JSON_SPIFFS_KEY_FLIPDISPLAY] = Settings->flipDisplay;
+    json[JSON_SPIFFS_KEY_CURRENCY] = Settings->Currency;
+    json[JSON_SPIFFS_KEY_SCREENTIMEOUT] = Settings->ScreenTimeout;
+    json[JSON_SPIFFS_KEY_NIGHTDIM] = Settings->nightDim;
+    json[JSON_SPIFFS_KEY_NIGHTBRIGHTNESS] = Settings->NightBrightness;
+    json[JSON_SPIFFS_KEY_NIGHTFADE] = Settings->NightFade;
+    json[JSON_SPIFFS_KEY_LATITUDE] = Settings->Latitude;
+    json[JSON_SPIFFS_KEY_LONGITUDE] = Settings->Longitude;
+#ifdef NO_DISPLAY
+    json[JSON_SPIFFS_KEY_STATUSLED] = Settings->statusLed;
+#endif
+#ifdef HAS_RGB_LED
+    json[JSON_SPIFFS_KEY_LEDMODE] = Settings->ledMode;
+    json[JSON_SPIFFS_KEY_LEDCOLOR] = Settings->ledColor;
+    json[JSON_SPIFFS_KEY_LEDBRIGHTNESS] = Settings->ledBrightness;
+    json[JSON_SPIFFS_KEY_LEDSCREENOFF] = Settings->ledScreenOff;
+#endif
+}
+
+/// @brief The JSON of the config file into the settings; a missing key keeps its default.
+void jsonToSettings(const JsonDocument &json, TSettings* Settings)
+{
+    Settings->PoolAddress = json[JSON_SPIFFS_KEY_POOLURL] | Settings->PoolAddress;
+    // bounded copies, and none at all when the key is missing (the stock
+    // strcpy then copied the field onto itself)
+    if (const char *v = json[JSON_SPIFFS_KEY_POOLPASS].as<const char *>())
+        strlcpy(Settings->PoolPassword, v, sizeof(Settings->PoolPassword));
+    if (const char *v = json[JSON_SPIFFS_KEY_WALLETID].as<const char *>())
+        strlcpy(Settings->BtcWallet, v, sizeof(Settings->BtcWallet));
+    if (json.containsKey(JSON_SPIFFS_KEY_POOLPORT))
+        Settings->PoolPort = json[JSON_SPIFFS_KEY_POOLPORT].as<int>();
+    Settings->BackupPoolAddress = json[JSON_SPIFFS_KEY_BACKUPPOOLURL] | Settings->BackupPoolAddress;
+    Settings->BackupPoolPort = json[JSON_SPIFFS_KEY_BACKUPPOOLPORT] | Settings->BackupPoolPort;
+    strlcpy(Settings->BackupPoolPassword, json[JSON_SPIFFS_KEY_BACKUPPOOLPASS] | Settings->BackupPoolPassword, sizeof(Settings->BackupPoolPassword));
+    Settings->WebPassword = json[JSON_SPIFFS_KEY_WEBPASSWORD] | DEFAULT_WEBPASSWORD;
+    if (Settings->WebPassword.isEmpty())
+        Settings->WebPassword = DEFAULT_WEBPASSWORD;
+    Settings->MqttEnabled = json[JSON_SPIFFS_KEY_MQTTENABLED] | Settings->MqttEnabled;
+    Settings->MqttHost = json[JSON_SPIFFS_KEY_MQTTHOST] | Settings->MqttHost;
+    Settings->MqttPort = json[JSON_SPIFFS_KEY_MQTTPORT] | Settings->MqttPort;
+    Settings->MqttUser = json[JSON_SPIFFS_KEY_MQTTUSER] | Settings->MqttUser;
+    Settings->MqttPass = json[JSON_SPIFFS_KEY_MQTTPASS] | Settings->MqttPass;
+    Settings->MqttTopic = json[JSON_SPIFFS_KEY_MQTTTOPIC] | Settings->MqttTopic;
+    if (json.containsKey(JSON_SPIFFS_KEY_TIMEZONE))
+        Settings->Timezone = json[JSON_SPIFFS_KEY_TIMEZONE].as<int>();
+    if (json.containsKey(JSON_SPIFFS_KEY_STATS2NV))
+        Settings->saveStats = json[JSON_SPIFFS_KEY_STATS2NV].as<bool>();
+    if (json.containsKey(JSON_SPIFFS_KEY_INVCOLOR)) {
+        Settings->invertColors = json[JSON_SPIFFS_KEY_INVCOLOR].as<bool>();
+    } else {
+        Settings->invertColors = false;
+    }
+    if (json.containsKey(JSON_SPIFFS_KEY_BRIGHTNESS)) {
+        Settings->Brightness = json[JSON_SPIFFS_KEY_BRIGHTNESS].as<int>();
+    } else {
+        Settings->Brightness = 250;
+    }
+    Settings->MinerName = json[JSON_SPIFFS_KEY_MINERNAME] | DEFAULT_MINERNAME;
+    Settings->flipDisplay = json[JSON_SPIFFS_KEY_FLIPDISPLAY] | false;
+    Settings->Currency = json[JSON_SPIFFS_KEY_CURRENCY] | DEFAULT_CURRENCY;
+    Settings->ScreenTimeout = json[JSON_SPIFFS_KEY_SCREENTIMEOUT] | DEFAULT_SCREENTIMEOUT;
+    Settings->nightDim = json[JSON_SPIFFS_KEY_NIGHTDIM] | DEFAULT_NIGHTDIM;
+    Settings->NightBrightness = json[JSON_SPIFFS_KEY_NIGHTBRIGHTNESS] | DEFAULT_NIGHTBRIGHTNESS;
+    Settings->NightFade = json[JSON_SPIFFS_KEY_NIGHTFADE] | DEFAULT_NIGHTFADE;
+    Settings->Latitude = json[JSON_SPIFFS_KEY_LATITUDE] | 0.0f;
+    Settings->Longitude = json[JSON_SPIFFS_KEY_LONGITUDE] | 0.0f;
+#ifdef NO_DISPLAY
+    Settings->statusLed = json[JSON_SPIFFS_KEY_STATUSLED] | DEFAULT_STATUSLED;
+#endif
+#ifdef HAS_RGB_LED
+    Settings->ledMode = json[JSON_SPIFFS_KEY_LEDMODE] | DEFAULT_LEDMODE;
+    Settings->ledColor = json[JSON_SPIFFS_KEY_LEDCOLOR] | (uint32_t)DEFAULT_LEDCOLOR;
+    Settings->ledBrightness = json[JSON_SPIFFS_KEY_LEDBRIGHTNESS] | DEFAULT_LEDBRIGHTNESS;
+    Settings->ledScreenOff = json[JSON_SPIFFS_KEY_LEDSCREENOFF] | DEFAULT_LEDSCREENOFF;
+#endif
+}
 
 /// @brief Save settings to config file on SPIFFS
 /// @param TSettings* Settings to be saved.
@@ -51,41 +156,7 @@ bool nvMemory::saveConfig(TSettings* Settings)
 
         // Create a JSON document (on the heap: it has outgrown a small stack)
         DynamicJsonDocument json(3072); // room for the MQTT fields too
-        json[JSON_SPIFFS_KEY_POOLURL] = Settings->PoolAddress;
-        json[JSON_SPIFFS_KEY_POOLPORT] = Settings->PoolPort;
-        json[JSON_SPIFFS_KEY_POOLPASS] = Settings->PoolPassword;
-        json[JSON_SPIFFS_KEY_WALLETID] = Settings->BtcWallet;
-        json[JSON_SPIFFS_KEY_BACKUPPOOLURL] = Settings->BackupPoolAddress;
-        json[JSON_SPIFFS_KEY_BACKUPPOOLPORT] = Settings->BackupPoolPort;
-        json[JSON_SPIFFS_KEY_BACKUPPOOLPASS] = Settings->BackupPoolPassword;
-        json[JSON_SPIFFS_KEY_WEBPASSWORD] = Settings->WebPassword;
-        json[JSON_SPIFFS_KEY_MQTTENABLED] = Settings->MqttEnabled;
-        json[JSON_SPIFFS_KEY_MQTTHOST] = Settings->MqttHost;
-        json[JSON_SPIFFS_KEY_MQTTPORT] = Settings->MqttPort;
-        json[JSON_SPIFFS_KEY_MQTTUSER] = Settings->MqttUser;
-        json[JSON_SPIFFS_KEY_MQTTPASS] = Settings->MqttPass;
-        json[JSON_SPIFFS_KEY_MQTTTOPIC] = Settings->MqttTopic;
-        json[JSON_SPIFFS_KEY_TIMEZONE] = Settings->Timezone;
-        json[JSON_SPIFFS_KEY_STATS2NV] = Settings->saveStats;
-        json[JSON_SPIFFS_KEY_INVCOLOR] = Settings->invertColors;
-        json[JSON_SPIFFS_KEY_BRIGHTNESS] = Settings->Brightness;
-        json[JSON_SPIFFS_KEY_FLIPDISPLAY] = Settings->flipDisplay;
-        json[JSON_SPIFFS_KEY_CURRENCY] = Settings->Currency;
-        json[JSON_SPIFFS_KEY_SCREENTIMEOUT] = Settings->ScreenTimeout;
-        json[JSON_SPIFFS_KEY_NIGHTDIM] = Settings->nightDim;
-        json[JSON_SPIFFS_KEY_NIGHTBRIGHTNESS] = Settings->NightBrightness;
-        json[JSON_SPIFFS_KEY_NIGHTFADE] = Settings->NightFade;
-        json[JSON_SPIFFS_KEY_LATITUDE] = Settings->Latitude;
-        json[JSON_SPIFFS_KEY_LONGITUDE] = Settings->Longitude;
-#ifdef NO_DISPLAY
-        json[JSON_SPIFFS_KEY_STATUSLED] = Settings->statusLed;
-#endif
-#ifdef HAS_RGB_LED
-        json[JSON_SPIFFS_KEY_LEDMODE] = Settings->ledMode;
-        json[JSON_SPIFFS_KEY_LEDCOLOR] = Settings->ledColor;
-        json[JSON_SPIFFS_KEY_LEDBRIGHTNESS] = Settings->ledBrightness;
-        json[JSON_SPIFFS_KEY_LEDSCREENOFF] = Settings->ledScreenOff;
-#endif
+        settingsToJson(Settings, json);
 
         printConfig(json);
 
@@ -158,58 +229,7 @@ bool nvMemory::loadConfig(TSettings* Settings)
                 printConfig(json);
                 if (!error)
                 {
-                    Settings->PoolAddress = json[JSON_SPIFFS_KEY_POOLURL] | Settings->PoolAddress;
-                    // bounded copies, and none at all when the key is missing (the stock
-                    // strcpy then copied the field onto itself)
-                    if (const char *v = json[JSON_SPIFFS_KEY_POOLPASS].as<const char *>())
-                        strlcpy(Settings->PoolPassword, v, sizeof(Settings->PoolPassword));
-                    if (const char *v = json[JSON_SPIFFS_KEY_WALLETID].as<const char *>())
-                        strlcpy(Settings->BtcWallet, v, sizeof(Settings->BtcWallet));
-                    if (json.containsKey(JSON_SPIFFS_KEY_POOLPORT))
-                        Settings->PoolPort = json[JSON_SPIFFS_KEY_POOLPORT].as<int>();
-                    Settings->BackupPoolAddress = json[JSON_SPIFFS_KEY_BACKUPPOOLURL] | Settings->BackupPoolAddress;
-                    Settings->BackupPoolPort = json[JSON_SPIFFS_KEY_BACKUPPOOLPORT] | Settings->BackupPoolPort;
-                    strlcpy(Settings->BackupPoolPassword, json[JSON_SPIFFS_KEY_BACKUPPOOLPASS] | Settings->BackupPoolPassword, sizeof(Settings->BackupPoolPassword));
-                    Settings->WebPassword = json[JSON_SPIFFS_KEY_WEBPASSWORD] | DEFAULT_WEBPASSWORD;
-                    if (Settings->WebPassword.isEmpty())
-                        Settings->WebPassword = DEFAULT_WEBPASSWORD;
-                    Settings->MqttEnabled = json[JSON_SPIFFS_KEY_MQTTENABLED] | Settings->MqttEnabled;
-                    Settings->MqttHost = json[JSON_SPIFFS_KEY_MQTTHOST] | Settings->MqttHost;
-                    Settings->MqttPort = json[JSON_SPIFFS_KEY_MQTTPORT] | Settings->MqttPort;
-                    Settings->MqttUser = json[JSON_SPIFFS_KEY_MQTTUSER] | Settings->MqttUser;
-                    Settings->MqttPass = json[JSON_SPIFFS_KEY_MQTTPASS] | Settings->MqttPass;
-                    Settings->MqttTopic = json[JSON_SPIFFS_KEY_MQTTTOPIC] | Settings->MqttTopic;
-                    if (json.containsKey(JSON_SPIFFS_KEY_TIMEZONE))
-                        Settings->Timezone = json[JSON_SPIFFS_KEY_TIMEZONE].as<int>();
-                    if (json.containsKey(JSON_SPIFFS_KEY_STATS2NV))
-                        Settings->saveStats = json[JSON_SPIFFS_KEY_STATS2NV].as<bool>();
-                    if (json.containsKey(JSON_SPIFFS_KEY_INVCOLOR)) {
-                        Settings->invertColors = json[JSON_SPIFFS_KEY_INVCOLOR].as<bool>();
-                    } else {
-                        Settings->invertColors = false;
-                    }
-                    if (json.containsKey(JSON_SPIFFS_KEY_BRIGHTNESS)) {
-                        Settings->Brightness = json[JSON_SPIFFS_KEY_BRIGHTNESS].as<int>();
-                    } else {
-                        Settings->Brightness = 250;
-                    }
-                    Settings->flipDisplay = json[JSON_SPIFFS_KEY_FLIPDISPLAY] | false;
-                    Settings->Currency = json[JSON_SPIFFS_KEY_CURRENCY] | DEFAULT_CURRENCY;
-                    Settings->ScreenTimeout = json[JSON_SPIFFS_KEY_SCREENTIMEOUT] | DEFAULT_SCREENTIMEOUT;
-                    Settings->nightDim = json[JSON_SPIFFS_KEY_NIGHTDIM] | DEFAULT_NIGHTDIM;
-                    Settings->NightBrightness = json[JSON_SPIFFS_KEY_NIGHTBRIGHTNESS] | DEFAULT_NIGHTBRIGHTNESS;
-                    Settings->NightFade = json[JSON_SPIFFS_KEY_NIGHTFADE] | DEFAULT_NIGHTFADE;
-                    Settings->Latitude = json[JSON_SPIFFS_KEY_LATITUDE] | 0.0f;
-                    Settings->Longitude = json[JSON_SPIFFS_KEY_LONGITUDE] | 0.0f;
-#ifdef NO_DISPLAY
-                    Settings->statusLed = json[JSON_SPIFFS_KEY_STATUSLED] | DEFAULT_STATUSLED;
-#endif
-#ifdef HAS_RGB_LED
-                    Settings->ledMode = json[JSON_SPIFFS_KEY_LEDMODE] | DEFAULT_LEDMODE;
-                    Settings->ledColor = json[JSON_SPIFFS_KEY_LEDCOLOR] | (uint32_t)DEFAULT_LEDCOLOR;
-                    Settings->ledBrightness = json[JSON_SPIFFS_KEY_LEDBRIGHTNESS] | DEFAULT_LEDBRIGHTNESS;
-                    Settings->ledScreenOff = json[JSON_SPIFFS_KEY_LEDSCREENOFF] | DEFAULT_LEDSCREENOFF;
-#endif
+                    jsonToSettings(json, Settings);
                     return true;
                 }
                 else

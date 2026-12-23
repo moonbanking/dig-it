@@ -592,6 +592,7 @@ void runStratumWorker(void *name) {
 
   // connect to pool  
   double currentPoolDifficulty = DEFAULT_DIFFICULTY;
+  bool firstJob = true; // no job yet since connecting to the pool
   uint32_t nonce_pool = 0;
   uint32_t job_pool = 0xFFFFFFFF;
   uint32_t last_job_time = millis();
@@ -697,6 +698,7 @@ void runStratumWorker(void *name) {
       tx_suggest_difficulty(client, currentPoolDifficulty);
 
       isMinerSuscribed=true;
+      firstJob = true;
       uint32_t time_now = millis();
       mLastTXtoPool = time_now;
       last_job_time = time_now;
@@ -764,6 +766,10 @@ void runStratumWorker(void *name) {
                                           }
                                           mJob = newJob;
                                           mMiner = newMiner;
+#ifdef TIP_FROM_POOL
+                                          notePoolTip(mJob.coinb1.c_str(), mJob.prev_block_hash.c_str(), firstJob);
+#endif
+                                          firstJob = false;
 
                                           // The old job kept mining while the new one was prepared above
                                           // (calculateMiningData prints a lot to the UART, which blocks for
@@ -1758,6 +1764,7 @@ static inline void nerd_sha_ll_fill_text_block_sha256_double()
 typedef uint32_t (*pl_mine_fn)(volatile uint32_t *sha_base, pl_ctx_t *ctx);
 
 // src/pipelined_hw_sha_classic_v2.S: counted delays, no status polling.
+extern "C" uint32_t pipelined_hw_mine_classic_v2_late(volatile uint32_t *sha_base, pl_ctx_t *ctx);
 extern "C" uint32_t pipelined_hw_mine_classic_v2(volatile uint32_t *sha_base, pl_ctx_t *ctx);
 extern "C" uint32_t pipelined_hw_mine_classic_v2_margin(volatile uint32_t *sha_base, pl_ctx_t *ctx);
 extern "C" uint32_t pipelined_hw_mine_classic_v2_wide(volatile uint32_t *sha_base, pl_ctx_t *ctx);
@@ -1824,6 +1831,9 @@ static uint32_t pl_mine_plain(volatile uint32_t *sha_base, pl_ctx_t *ctx)
 }
 
 static const struct { pl_mine_fn fn; const char *name; } s_pl_loops[] = {
+#ifdef HW_SHA_LATE
+  {pipelined_hw_mine_classic_v2_late,   "fastest"}, // 2% quicker, a wrong hash in a few thousand
+#endif
   {pipelined_hw_mine_classic_v2,        "fast"},
   {pipelined_hw_mine_classic_v2_margin, "fast, +2 margins"},
   {pipelined_hw_mine_classic_v2_wide,   "fast, wide margins"},
@@ -1873,6 +1883,14 @@ static void pl_select_loop()
 {
   g_hwShaMutex.lock();
   esp_sha_lock_engine(SHA2_256);
+  #ifdef HW_SHA_OWNED
+  // Taken here for good, all three: they share the registers the loops write
+  // to. mbedTLS only ever TRIES to take an engine and hashes in software when
+  // it can't, so HTTPS and WiFi carry on beside the miner instead of pausing
+  // it. (Nothing else in the firmware waits for an engine.)
+  esp_sha_lock_engine(SHA1);
+  esp_sha_lock_engine(SHA2_512);
+  #endif
   periph_module_reset(PERIPH_SHA_MODULE);
   unsigned n = 0;
   const unsigned chip_rev = efuse_hal_get_major_chip_version();
@@ -1890,10 +1908,12 @@ static void pl_select_loop()
     n++;
   }
   #ifdef PL_FORCE_LOOP
-  n = PL_FORCE_LOOP; // A/B testing: 0 fast, 1 +2 margins, 2 wide margins, 3 polled, 4 plain
+  n = PL_FORCE_LOOP; // A/B testing: 0 fast, 1 +2 margins, 2 wide margins, 3 polled, 4 plain; one more each with HW_SHA_LATE
   #endif
   s_pl_loop = n;
+  #ifndef HW_SHA_OWNED
   esp_sha_unlock_engine(SHA2_256);
+  #endif
   g_hwShaMutex.unlock();
   Serial.printf("[MINER] HW SHA loop: %s\n", s_pl_loops[n].name);
 }
@@ -1902,15 +1922,36 @@ static void pl_select_loop()
 // the share of candidates software does NOT confirm a running estimate of how
 // many hashes the loop gets wrong. It is ~0 when healthy; if it ever isn't,
 // stop trusting the loop and use the next, more conservative one.
+static volatile uint32_t s_plCandidates = 0, s_plWrong = 0; // since boot, for /api/status
+static volatile uint32_t s_hwIdleMs = 0; // time the HW miner had nothing to do
+uint32_t hwShaIdleMs(void) { return s_hwIdleMs; }
+
+void hwShaHealth(const char *&loop, uint32_t &candidates, uint32_t &wrong)
+{
+  loop = s_pl_loops[s_pl_loop].name;
+  candidates = s_plCandidates;
+  wrong = s_plWrong;
+}
+
 static void pl_health(bool confirmed)
 {
   static uint32_t hits = 0, unconfirmed = 0;
   hits++;
+  s_plCandidates++;
   if (!confirmed)
+  {
     unconfirmed++;
+    s_plWrong++;
+  }
   if (hits < 256)
     return;
-  if (unconfirmed >= 8 && s_pl_loop + 1 < PL_LOOP_COUNT)
+#ifdef HW_SHA_LATE
+  // "fastest" may get a few wrong: it goes when they cost as much as it gains.
+  const uint32_t tooMany = s_pl_loop == 0 ? 5 : 8;
+#else
+  const uint32_t tooMany = 8;
+#endif
+  if (unconfirmed >= tooMany && s_pl_loop + 1 < PL_LOOP_COUNT)
   {
     s_pl_loop++;
     Serial.printf("[MINER] %u of %u HW candidates not confirmed; switching HW SHA loop to: %s\n",
@@ -2005,8 +2046,10 @@ void minerWorkerHw(void * task_id)
       uint8_t job_in_work = job->id & 0xFF;
       memcpy(sha_buffer, job->sha_buffer, 80);
 
+#ifndef HW_SHA_OWNED // otherwise held since pl_select_loop()
       g_hwShaMutex.lock();
       esp_sha_lock_engine(SHA2_256);
+#endif
 #ifdef PIPELINED_ASM_MINING
       {
         if (job->id != pipelined_last_job_id)
@@ -2160,13 +2203,20 @@ void minerWorkerHw(void * task_id)
         }
       }
 #endif // PIPELINED_ASM_MINING
+#ifndef HW_SHA_OWNED
       esp_sha_unlock_engine(SHA2_256);
       g_hwShaMutex.unlock();
+#endif
       #ifdef DEBUG_MINING
       debugChunkEndUs = esp_timer_get_time();
       #endif
     } else
+    {
       vTaskDelay(2 / portTICK_PERIOD_MS);
+      #ifdef PIPELINED_ASM_MINING
+      s_hwIdleMs += 2;
+      #endif
+    }
 
     esp_task_wdt_reset();
   }

@@ -8,12 +8,14 @@
 #include "wManager.h"
 #include "mining.h"
 #include "monitor.h"
+#include "timeutil.h"
 #include "mqttPublisher.h"
 #include "drivers/devices/device.h"
 #include "drivers/displays/display.h"
 #include "drivers/storage/storage.h"
 #include "currency.h"
 #include "cities.h"
+#include "settingsMerge.h"
 #include "webMonitorPage.h"
 #ifdef M5STICK_C_PLUS2
 #include "m5stickPlus2Hw.h"
@@ -119,6 +121,11 @@ static void handleRoot()
               "set your own at the bottom of the page.</p>");
   page += F("<form method='POST' action='/save'>");
 
+#ifdef ESP32_2432S028R
+  page += "<label>Name on the screen (up to " + String(MINERNAME_MAX) + " characters)</label><input type='text' name='mname' maxlength='" +
+          String(MINERNAME_MAX) + "' value='" + htmlEscape(Settings.MinerName) + "'>";
+  page += F("<small>Shown top left. Long names are drawn smaller. Empty: " DEFAULT_MINERNAME ".</small>");
+#endif
   page += "<label>Pool URL</label><input type='text' name='pool' value='" + htmlEscape(Settings.PoolAddress) + "'>";
   page += "<label>Pool Port</label><input type='number' name='port' value='" + String(Settings.PoolPort) + "'>";
   page += "<label>Pool Password (optional)</label><input type='text' name='poolpass' value='" + htmlEscape(String(Settings.PoolPassword)) + "'>";
@@ -131,6 +138,26 @@ static void handleRoot()
           String(POOL_FAILBACK_ms / 60000) + " minutes). Now mining on the " + (onBackupPool() ? "<b>backup</b>" : "main") + " pool.</small>";
 #ifdef AUTO_DST_EU
   page += "<label>Timezone: UTC offset in WINTER (France/Belgium/Switzerland: 1). Summer time is added automatically.</label><input type='number' name='tz' value='" + String(Settings.Timezone) + "'>";
+#elif defined(AUTO_DST_US)
+  {
+    static const struct { int offset; const char *name; } kZones[] = {
+        {-5, "Eastern"}, {-6, "Central"}, {-7, "Mountain"}, {-8, "Pacific"}, {-9, "Alaska"}, {-10, "Hawaii (no daylight saving)"}};
+    page += F("<label>Time zone (US)</label><select name='tz'>");
+    bool listed = false;
+    for (const auto &z : kZones)
+    {
+      page += "<option value='" + String(z.offset) + "'";
+      if (Settings.Timezone == z.offset)
+      {
+        page += " selected";
+        listed = true;
+      }
+      page += ">" + String(z.name) + "</option>";
+    }
+    if (!listed) // set some other way: keep it
+      page += "<option value='" + String(Settings.Timezone) + "' selected>UTC offset " + String(Settings.Timezone) + "</option>";
+    page += F("</select><small>Daylight saving time is automatic.</small>");
+  }
 #else
   page += "<label>Timezone (UTC offset, -12/+12)</label><input type='number' name='tz' value='" + String(Settings.Timezone) + "'>";
 #endif
@@ -252,6 +279,71 @@ static void handleRoot()
   webCfgServer.sendContent(""); // ends the chunked response
 }
 
+// Saved settings into use without a restart, each part by the task that reads
+// it. False: they need one (invert and flip are set when the display starts).
+static bool applySettings(const TSettings &before, const TSettings &next, bool &poolChanged)
+{
+  poolChanged = false;
+  if (next.invertColors != before.invertColors || next.flipDisplay != before.flipDisplay)
+    return false;
+  poolChanged = next.PoolAddress != before.PoolAddress || next.PoolPort != before.PoolPort ||
+                strcmp(next.BtcWallet, before.BtcWallet) != 0 ||
+                strcmp(next.PoolPassword, before.PoolPassword) != 0;
+  const bool backupChanged = next.BackupPoolAddress != before.BackupPoolAddress ||
+                             next.BackupPoolPort != before.BackupPoolPort ||
+                             strcmp(next.BackupPoolPassword, before.BackupPoolPassword) != 0;
+  if (poolChanged || backupChanged)
+    requestPoolChange(next); // stratum task reconnects if the pool in use changed
+  Settings.WebPassword = next.WebPassword; // this task is the only reader
+  if (next.MqttEnabled != before.MqttEnabled || next.MqttHost != before.MqttHost || next.MqttPort != before.MqttPort ||
+      next.MqttUser != before.MqttUser || next.MqttPass != before.MqttPass || next.MqttTopic != before.MqttTopic)
+  {
+    // read by mqttProcess() on this same task (Arduino loop)
+    Settings.MqttEnabled = next.MqttEnabled;
+    Settings.MqttHost = next.MqttHost;
+    Settings.MqttPort = next.MqttPort;
+    Settings.MqttUser = next.MqttUser;
+    Settings.MqttPass = next.MqttPass;
+    Settings.MqttTopic = next.MqttTopic;
+    mqttSettingsChanged();
+  }
+  if (!next.Currency.equalsIgnoreCase(before.Currency))
+    requestCurrencyChange(currencyFor(next.Currency).code); // monitor task
+  Settings.Timezone = next.Timezone; // monitor task moves the clock
+  Settings.saveStats = next.saveStats;
+  if (next.MinerName != before.MinerName)
+  {
+    std::lock_guard<std::mutex> lock(g_settingsMutex); // read by the monitor task
+    Settings.MinerName = next.MinerName; // the header redraws within a second or so
+  }
+#ifdef HAS_BACKLIGHT_CONTROL
+  // backlightTick() on the monitor task sets the backlight from these
+  // within a second.
+  Settings.Brightness = next.Brightness;
+  Settings.nightDim = next.nightDim;
+  Settings.NightBrightness = next.NightBrightness;
+  Settings.NightFade = next.NightFade;
+  Settings.Latitude = next.Latitude;
+  Settings.Longitude = next.Longitude;
+  if (next.ScreenTimeout != before.ScreenTimeout)
+  {
+    Settings.ScreenTimeout = next.ScreenTimeout;
+    wakeScreen(); // back on if it had timed out; the new timeout counts from now
+  }
+#endif
+#ifdef NO_DISPLAY
+  Settings.statusLed = next.statusLed;
+#endif
+#ifdef HAS_RGB_LED
+  // rgbLedTick() on the monitor task picks these up on its next pass.
+  Settings.ledMode = next.ledMode;
+  Settings.ledColor = next.ledColor;
+  Settings.ledBrightness = next.ledBrightness;
+  Settings.ledScreenOff = next.ledScreenOff;
+#endif
+  return true;
+}
+
 static void handleSave()
 {
   if (!checkAuth())
@@ -287,6 +379,10 @@ static void handleSave()
     next.WebPassword = webPass;
   }
 
+#ifdef ESP32_2432S028R
+  if (webCfgServer.hasArg("mname"))
+    next.MinerName = cleanMinerName(webCfgServer.arg("mname"));
+#endif
   if (webCfgServer.hasArg("pool"))
   {
     next.PoolAddress = webCfgServer.arg("pool");
@@ -383,61 +479,10 @@ static void handleSave()
 
   saveSettingsToFlash(&next);
 
-  const bool restart = next.invertColors != before.invertColors || next.flipDisplay != before.flipDisplay;
-  if (!restart)
+  bool poolChanged;
+  if (applySettings(before, next, poolChanged))
   {
-    const bool poolChanged = next.PoolAddress != before.PoolAddress || next.PoolPort != before.PoolPort ||
-                             strcmp(next.BtcWallet, before.BtcWallet) != 0 ||
-                             strcmp(next.PoolPassword, before.PoolPassword) != 0;
-    const bool backupChanged = next.BackupPoolAddress != before.BackupPoolAddress ||
-                               next.BackupPoolPort != before.BackupPoolPort ||
-                               strcmp(next.BackupPoolPassword, before.BackupPoolPassword) != 0;
-    if (poolChanged || backupChanged)
-      requestPoolChange(next); // stratum task reconnects if the pool in use changed
     const bool passChanged = next.WebPassword != before.WebPassword;
-    Settings.WebPassword = next.WebPassword; // this task is the only reader
-    if (next.MqttEnabled != before.MqttEnabled || next.MqttHost != before.MqttHost || next.MqttPort != before.MqttPort ||
-        next.MqttUser != before.MqttUser || next.MqttPass != before.MqttPass || next.MqttTopic != before.MqttTopic)
-    {
-      // read by mqttProcess() on this same task (Arduino loop)
-      Settings.MqttEnabled = next.MqttEnabled;
-      Settings.MqttHost = next.MqttHost;
-      Settings.MqttPort = next.MqttPort;
-      Settings.MqttUser = next.MqttUser;
-      Settings.MqttPass = next.MqttPass;
-      Settings.MqttTopic = next.MqttTopic;
-      mqttSettingsChanged();
-    }
-    if (!next.Currency.equalsIgnoreCase(before.Currency))
-      requestCurrencyChange(currencyFor(next.Currency).code); // monitor task
-    Settings.Timezone = next.Timezone; // monitor task moves the clock
-    Settings.saveStats = next.saveStats;
-#ifdef HAS_BACKLIGHT_CONTROL
-    // backlightTick() on the monitor task sets the backlight from these
-    // within a second.
-    Settings.Brightness = next.Brightness;
-    Settings.nightDim = next.nightDim;
-    Settings.NightBrightness = next.NightBrightness;
-    Settings.NightFade = next.NightFade;
-    Settings.Latitude = next.Latitude;
-    Settings.Longitude = next.Longitude;
-    if (next.ScreenTimeout != before.ScreenTimeout)
-    {
-      Settings.ScreenTimeout = next.ScreenTimeout;
-      wakeScreen(); // back on if it had timed out; the new timeout counts from now
-    }
-#endif
-#ifdef NO_DISPLAY
-    Settings.statusLed = next.statusLed;
-#endif
-#ifdef HAS_RGB_LED
-    // rgbLedTick() on the monitor task picks these up on its next pass.
-    Settings.ledMode = next.ledMode;
-    Settings.ledColor = next.ledColor;
-    Settings.ledBrightness = next.ledBrightness;
-    Settings.ledScreenOff = next.ledScreenOff;
-#endif
-
     String msg = poolChanged ? F("<p>Saved. Reconnecting to the pool with the new settings...</p>")
                              : F("<p>Saved and applied.</p>");
     if (passChanged)
@@ -468,6 +513,73 @@ static void handleSave()
   delay(1000);
   ESP.restart();
 }
+
+#ifdef SERIAL_CONFIG
+// The settings as JSON, for scripts (tools/nmcyd.py --host): the same keys,
+// limits and hidden passwords as over the USB cable (serialConfig.cpp), with
+// the settings page's login. The form's /save can't be used for a part of the
+// settings: a checkbox left out of it counts as unticked.
+static void sendJson(int code, JsonDocument &doc)
+{
+  String out;
+  serializeJson(doc, out);
+  webCfgServer.sendHeader("Cache-Control", "no-store");
+  webCfgServer.send(code, "application/json", out);
+}
+
+static void handleApiSettingsGet()
+{
+  if (!checkAuth())
+    return;
+  TSettings s = currentSettings();
+  DynamicJsonDocument json(3072);
+  settingsToJson(&s, json);
+  maskPasswords(json);
+  DynamicJsonDocument doc(3584);
+  doc["ok"] = true;
+  doc["defaultWebPassword"] = s.WebPassword == DEFAULT_WEBPASSWORD;
+  doc["settings"] = json;
+  sendJson(200, doc);
+}
+
+static void handleApiSettingsPost()
+{
+  if (!checkAuth())
+    return;
+  StaticJsonDocument<256> reply;
+  DynamicJsonDocument in(2048);
+  const TSettings before = currentSettings();
+  TSettings next = before;
+  String error;
+  if (!sameOrigin())
+    error = "not sent from this miner's own page";
+  else if (deserializeJson(in, webCfgServer.arg("plain").c_str()) || !in.is<JsonObject>())
+    error = "not a JSON object";
+  else
+    error = mergeSettings(in.as<JsonObjectConst>(), &next);
+  next.Currency = currencyFor(next.Currency).code;
+  if (error.isEmpty() && !saveSettingsToFlash(&next))
+    error = "could not write the settings";
+  if (!error.isEmpty())
+  {
+    reply["ok"] = false;
+    reply["error"] = error;
+    sendJson(400, reply);
+    return;
+  }
+  bool poolChanged;
+  const bool live = applySettings(before, next, poolChanged);
+  reply["ok"] = true;
+  reply["restarting"] = !live;
+  sendJson(200, reply);
+  if (!live)
+  {
+    saveStat(); // stats mined since the last periodic save
+    delay(1000);
+    ESP.restart();
+  }
+}
+#endif
 
 // Miner state as JSON for Home Assistant, scripts and dashboards. No login:
 // it is read-only and holds nothing the screen doesn't show, and no wallet
@@ -518,16 +630,40 @@ void fillMinerStatusJson(JsonDocument &doc)
   wifi["ip"] = WiFi.localIP().toString();
   doc["free_heap"] = ESP.getFreeHeap();
 
+#ifdef HW_SHA_OWNED
+  {
+    JsonObject hw = doc.createNestedObject("hw_sha");
+    const char *loop;
+    uint32_t candidates, wrong;
+    hwShaHealth(loop, candidates, wrong);
+    hw["loop"] = loop;
+    hw["candidates"] = candidates;
+    hw["wrong"] = wrong;
+    hw["idle_ms"] = hwShaIdleMs(); // since boot, waiting for the stratum task
+    doc["min_free_heap"] = ESP.getMinFreeHeap();
+    doc["monitor_stack_free"] = monitorStackFree();
+    doc["fetches_ok"] = fetchesOk();
+    doc["fetches_failed"] = fetchesFailed();
+  }
+#endif
   // Cached values only: nothing here may start an HTTPS fetch or an NTP
   // request (those run on the monitor task and pause the miner).
   JsonObject clock = doc.createNestedObject("clock");
   int hh, mi, ss, dd, mo, yy;
   if (getLocalClock(hh, mi, ss, dd, mo, yy)) {
-    char buf[16];
+    char buf[40];
     clock["synced"] = true;
+#ifdef CLOCK_12H
+    snprintf(buf, sizeof(buf), "%u:%02d:%02d %s", tu_hour12(hh), mi, ss, hh >= 12 ? "PM" : "AM");
+#else
     snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hh, mi, ss);
+#endif
     clock["time"] = buf;
+#ifdef DATE_LONG_US
+    tu_longDateUS(buf, sizeof(buf), yy, mo, dd);
+#else
     snprintf(buf, sizeof(buf), "%02d/%02d/%04d", dd, mo, yy);
+#endif
     clock["date"] = buf;
   } else {
     clock["synced"] = false;
@@ -549,7 +685,7 @@ void fillMinerStatusJson(JsonDocument &doc)
 static void handleStatus()
 {
   noteWebMonitorPoll(); // the live monitor (or a script) is watching
-  DynamicJsonDocument doc(1536);
+  DynamicJsonDocument doc(2048);
   fillMinerStatusJson(doc);
   String out;
   serializeJson(doc, out);
@@ -616,6 +752,10 @@ void setup_webConfig(void)
   webCfgServer.on("/settings", HTTP_GET, handleRoot);        // settings, login
   webCfgServer.on("/save", HTTP_POST, handleSave);
   webCfgServer.on("/api/status", HTTP_GET, handleStatus);
+#ifdef SERIAL_CONFIG
+  webCfgServer.on("/api/settings", HTTP_GET, handleApiSettingsGet);   // login
+  webCfgServer.on("/api/settings", HTTP_POST, handleApiSettingsPost); // login
+#endif
 #ifdef TDISPLAY_UI_SCREENSHOT
   // Dev builds: the screens rendered at boot (tDisplayPulseDriver.cpp),
   // run-length encoded; tools/tdisplay_shots.py turns them into PNGs.

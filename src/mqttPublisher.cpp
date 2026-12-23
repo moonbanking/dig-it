@@ -208,7 +208,7 @@ static void announce()
 
 static void publishState()
 {
-  DynamicJsonDocument doc(1536);
+  DynamicJsonDocument doc(2048);
   fillMinerStatusJson(doc);
   String out;
   serializeJson(doc, out);

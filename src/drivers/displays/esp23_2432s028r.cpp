@@ -2,7 +2,7 @@
 //
 // A dark, glassy, gauge-driven look: no bitmaps at all, everything is drawn
 // from primitives so the palette can be re-tinted at runtime (tap the
-// NERDMINER wordmark, top-left, to cycle accent colours).
+// miner name, top-left, to cycle accent colours).
 //
 //   MINE    segmented hashrate ring, stat tiles, pool strip
 //   MARKET  BTC price, block height, fees, difficulty, halving progress
@@ -20,11 +20,17 @@
 
 #include <TFT_eSPI.h>
 #include <TFT_eTouch.h>
+#ifndef ILI9341_GAMMASET
+#define ILI9341_GAMMASET 0x26 // same command on the ST7789
+#endif
 #include <WiFi.h>
 #include <Preferences.h>
 #include "media/myFonts.h"
 #include "version.h"
 #include "monitor.h"
+#include "mining.h"
+#include "timeutil.h"
+#include "wManager.h"
 #include "OpenFontRender.h"
 #include <SPI.h>
 #include "rotation.h"
@@ -101,15 +107,31 @@ static uint16_t mix565(uint16_t a, uint16_t b, uint8_t t)
 #define SCR_H 240
 #define HDR_H 26 // header band; hairline sits on the row below
 
+#ifdef DASH_SCREEN // mining and market data on one screen, then the clock
+#define SCR_DASH 0
+#define SCR_CLOCK 1
+#define SCR_MINE 98 // not shown
+#define SCR_MARKET 99
+#else
 #define SCR_MINE 0
 #define SCR_MARKET 1
 #define SCR_CLOCK 2
+#endif
 
 // Hashrate ring
+#ifdef DASH_SCREEN
+#define G_CX 60
+#define G_CY 83
+#define G_R 50
+#define G_RI 42
+#define SCR_GAUGE SCR_DASH
+#else
 #define G_CX 92
 #define G_CY 110
 #define G_R 78
 #define G_RI 67
+#define SCR_GAUGE SCR_MINE
+#endif
 #define G_SEGS 30
 #define G_MAX_KH 1200.0f // full-scale of the ring: 40 KH/s per segment (the CYD runs ~950)
 
@@ -149,6 +171,10 @@ enum WidgetId
   W_P1,
   W_P2,
   W_P3,
+  W_P4, // second row of cells (DASH_SCREEN)
+  W_P5,
+  W_P6,
+  W_P7,
   W_PRICE,
   W_BLOCK,
   W_M0, // 3 market tiles
@@ -157,6 +183,7 @@ enum WidgetId
   W_HALV,
   W_HH,
   W_COLON,
+  W_AMPM,
   W_MM,
   W_DATE,
   W_C0, // 3 clock tiles
@@ -234,6 +261,45 @@ static int textW(const char *s, unsigned size)
 {
   render.setFontSize(size);
   return render.getTextWidth("%s", s);
+}
+
+// Miner's name (settings page): first word plain, the rest in the accent
+// colour; one word is all accent. Drawn as large as fits in maxW, from size
+// down to minSize, then cut. cx >= 0 centres it there, otherwise it starts at
+// x. Returns the width.
+static String minerName()
+{
+  std::lock_guard<std::mutex> lock(g_settingsMutex); // the web server task writes it
+  return Settings.MinerName;
+}
+
+static int drawName(TFT_eSPI &d, String name, int x, int cx, int y, int maxW, unsigned size, unsigned minSize)
+{
+  for (;;)
+  {
+    const int sp = name.indexOf(' ');
+    const String a = sp > 0 ? name.substring(0, sp) : String();
+    const String b = sp > 0 ? name.substring(sp + 1) : name;
+    const int wa = a.length() ? textW(a.c_str(), size) + (int)(size * 2 + 2) / 5 : 0; // word + space
+    const int w = wa + textW(b.c_str(), size);
+    if (w > maxW && size > minSize)
+    {
+      size--;
+      continue;
+    }
+    if (w > maxW && name.length() > 1)
+    {
+      name.remove(name.length() - 1);
+      name.trim();
+      continue;
+    }
+    if (cx >= 0)
+      x = cx - w / 2;
+    if (a.length())
+      text(d, a.c_str(), x, y, size, C_TEXT, C_BG);
+    text(d, b.c_str(), x + wa, y, size, cAcc, C_BG);
+    return w;
+  }
 }
 
 // value + smaller unit, centred on cx
@@ -329,8 +395,12 @@ static String fmtDate(const String &s)
     return "";
   int yy = y - (m < 3 ? 1 : 0);
   int dow = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7;
-  char b[32];
+  char b[40];
+#ifdef DATE_LONG_US
+  tu_longDateUS(b, sizeof(b), y, m, d);
+#else
   snprintf(b, sizeof(b), "%s  %d %s %d", wd[dow], d, mon[m - 1], y);
+#endif
   return String(b);
 }
 
@@ -404,19 +474,17 @@ struct HdrV
 
 static void drawHeader(const HdrV &h)
 {
-  char k[64];
-  snprintf(k, sizeof(k), "%s|%s|%d|%d|%d", h.time.c_str(), h.ip.c_str(), h.bars, h.status, accentIdx);
+  char k[80];
+  const String name = minerName();
+  snprintf(k, sizeof(k), "%s|%s|%s|%d|%d|%d", name.c_str(), h.time.c_str(), h.ip.c_str(), h.bars, h.status, accentIdx);
   if (!need(W_HDR, k))
     return;
   const int X0 = 24, W = SCR_W - X0;
   if (!wBegin(W, HDR_H, C_BG))
     return;
 
-  // wordmark
-  int wn = textW("NERD", 14);
-  text(wgt, "NERD", 2, 5, 14, C_TEXT, C_BG);
-  text(wgt, "MINER", 2 + wn + 1, 5, 14, cAcc, C_BG);
-  int wm = 2 + wn + 1 + textW("MINER", 14);
+  // the miner's name; no wider than the original wordmark
+  int wm = 2 + drawName(wgt, name, 2, -1, 5, 88, 14, 10);
 
   // state chip
   const char *label = "SETUP";
@@ -661,12 +729,132 @@ static void paintMarket(const MarketV &m)
   drawStrip(m.strip);
 }
 
+// ============================================================ DASH screen ==
+// MINE and MARKET in one: small hashrate ring, price, network, halving, and
+// two rows of cells for the miner itself.
+
+#ifdef DASH_SCREEN
+struct DashV
+{
+  HdrV hdr;
+  String hash;
+  float kh;
+  String price, block, fee, lastBlock;
+  int pct;
+  String remaining;
+  String l[8], v[8];
+  bool flash; // a share was just accepted
+  bool found; // a block was found
+};
+
+#define DASH_ACCEPTED 2 // cells that change colour
+#define DASH_BLOCKS 0
+#define DASH_X 120 // cards right of the ring
+#define DASH_CELLS_Y 170
+
+static void chromeDash(TFT_eSPI &d)
+{
+  memset(segLvl, 0xFF, sizeof(segLvl));
+  gaugeDraw(d, gaugeShown);
+  panel(d, DASH_X, 32, 192, 50, 8, C_PANEL, C_EDGE, C_BG);
+  text(d, btcPairLabel().c_str(), DASH_X + 10, 36, 9, C_DIM, C_PANEL);
+  text(d, "BLOCK HEIGHT", 302, 36, 9, C_DIM, C_PANEL, Align::TopRight);
+  panel(d, 8, 136, 304, 30, 8, C_PANEL, C_EDGE, C_BG);
+  panel(d, 8, DASH_CELLS_Y, 304, 68, 8, C_PANEL, C_EDGE, C_BG);
+  d.drawFastHLine(18, DASH_CELLS_Y + 34, 284, C_EDGE);
+  for (int i = 1; i < 4; i++)
+    for (int r = 0; r < 2; r++)
+      d.drawFastVLine(12 + 74 * i, DASH_CELLS_Y + 7 + 34 * r, 20, C_EDGE);
+}
+
+static void dashLabels(DashV &m)
+{
+  static const char *const labels[8] = {"BLOCKS WON", "BEST DIFF", "ACCEPTED", "REJECTED",
+                                        "NETWORK", "POOL DIFF", "DIFFICULTY", "UPTIME"};
+  for (int i = 0; i < 8; i++)
+    m.l[i] = labels[i];
+}
+
+static void paintDash(const DashV &m)
+{
+  drawHeader(m.hdr);
+
+  String k = m.hash + "|" + accentIdx;
+  if (need(W_HERO, k) && wBegin(68, 44, C_BG))
+  {
+    text(wgt, m.hash.c_str(), 34, 0, m.hash.length() <= 5 ? 22 : 18, C_TEXT, C_BG, Align::TopCenter);
+    text(wgt, "KH/s", 34, 27, 11, cAcc, C_BG, Align::TopCenter);
+    wEnd(G_CX - 34, G_CY - 20);
+    done(W_HERO, k);
+  }
+
+  k = m.price + "|" + accentIdx;
+  if (need(W_PRICE, k) && wBegin(102, 34, C_PANEL))
+  {
+    unsigned sz = 24;
+    while (sz > 12 && textW(m.price.c_str(), sz) > 98)
+      sz--;
+    text(wgt, m.price.c_str(), 0, (24 - (int)sz) / 2, sz, C_TEXT, C_PANEL);
+    wEnd(DASH_X + 10, 46);
+    done(W_PRICE, k);
+  }
+
+  k = m.block + "|" + accentIdx;
+  if (need(W_BLOCK, k) && wBegin(68, 28, C_PANEL))
+  {
+    unsigned sz = 16; // smaller from block 1,000,000
+    while (sz > 10 && textW(m.block.c_str(), sz) > 64)
+      sz--;
+    text(wgt, m.block.c_str(), 68, 2 + (16 - (int)sz) / 2, sz, cAcc, C_PANEL, Align::TopRight);
+    wEnd(302 - 68, 50);
+    done(W_BLOCK, k);
+  }
+
+  drawTile(W_M0, DASH_X, 86, 94, 46, "NETWORK FEE", m.fee.c_str(), cAcc, C_TEXT, C_EDGE);
+  drawTile(W_M1, DASH_X + 98, 86, 94, 46, "LAST BLOCK", m.lastBlock.c_str(), cAlt, C_TEXT, C_EDGE);
+
+  char kb[48];
+  snprintf(kb, sizeof(kb), "%d|%s|%d", m.pct, m.remaining.c_str(), accentIdx);
+  if (need(W_HALV, kb) && wBegin(288, 26, C_PANEL))
+  {
+    text(wgt, "NEXT HALVING", 4, 1, 9, C_DIM, C_PANEL);
+    char pc[8];
+    snprintf(pc, sizeof(pc), "%d%%", m.pct);
+    text(wgt, pc, 4 + textW("NEXT HALVING", 9) + 8, 0, 11, cAcc, C_PANEL);
+    const String rem = commas(m.remaining) + " blocks left";
+    text(wgt, rem.c_str(), 284, 1, 10, C_TEXT, C_PANEL, Align::TopRight);
+    wgt.fillSmoothRoundRect(4, 17, 280, 6, 3, C_TRACK, C_PANEL);
+    const int fw = m.pct > 0 ? max(8, (280 * m.pct) / 100) : 0;
+    if (fw > 0)
+      gradBar(wgt, 4, 17, fw, 6, C_TRACK);
+    wEnd(16, 138);
+    done(W_HALV, kb);
+  }
+
+  for (int i = 0; i < 8; i++)
+  {
+    const uint16_t col = i == DASH_BLOCKS && m.found ? C_GOLD : i == DASH_ACCEPTED && m.flash ? cAcc : C_TEXT;
+    k = m.l[i] + "|" + m.v[i] + "|" + col;
+    if (!need(W_P0 + i, k) || !wBegin(70, 31, C_PANEL))
+      continue;
+    unsigned sz = 14;
+    while (sz > 9 && textW(m.v[i].c_str(), sz) > 60)
+      sz--;
+    text(wgt, m.l[i].c_str(), 6, 1, 9, C_DIM, C_PANEL);
+    text(wgt, m.v[i].c_str(), 6, 12 + (14 - (int)sz) / 2, sz, col, C_PANEL);
+    wEnd(14 + 74 * (i % 4), DASH_CELLS_Y + 2 + 34 * (i / 4));
+    done(W_P0 + i, k);
+  }
+}
+#endif // DASH_SCREEN
+
 // ============================================================ CLOCK screen ==
 
 struct ClockV
 {
   HdrV hdr;
   String hh, mm;
+  String ampm; // CLOCK_12H only, otherwise empty
   bool colon;
   String date, price, block, hash;
 };
@@ -714,20 +902,31 @@ static void paintClock(const ClockV &c)
 {
   drawHeader(c.hdr);
 
+  // One-digit hours (12-hour clock): move the whole line left by half a digit
+  // so it stays centred.
+  const int dx = c.hh.length() == 1 ? -26 : 0;
+  static int lastDx = 0;
+  if (dx != lastDx)
+  {
+    lastDx = dx;
+    out().fillRect(0, 32, SCR_W, 72, C_BG);
+    wkey[W_HH] = wkey[W_MM] = wkey[W_COLON] = wkey[W_AMPM] = "";
+  }
+
   // Glyph boxes start well above the digits (ascender space), so draw the
   // text 31px above the widget: digits then span local y 2..67.
   String k = c.hh + "|" + accentIdx;
   if (need(W_HH, k) && wBegin(112, 70, C_BG))
   {
     text(wgt, c.hh.c_str(), 110, -31, 92, C_TEXT, C_BG, Align::TopRight);
-    wEnd(34, 32);
+    wEnd(34 + dx, 32);
     done(W_HH, k);
   }
   k = c.mm + "|" + accentIdx;
   if (need(W_MM, k) && wBegin(112, 70, C_BG))
   {
     text(wgt, c.mm.c_str(), 2, -31, 92, cAcc, C_BG, Align::TopLeft);
-    wEnd(174, 32);
+    wEnd(174 + dx, 32);
     done(W_MM, k);
   }
   k = String(c.colon) + "|" + accentIdx;
@@ -736,15 +935,28 @@ static void paintClock(const ClockV &c)
     uint16_t dot = c.colon ? C_DIM : C_BG;
     wgt.fillSmoothCircle(14, 22, 5, dot, C_BG);
     wgt.fillSmoothCircle(14, 47, 5, dot, C_BG);
-    wEnd(146, 32);
+    wEnd(146 + dx, 32);
     done(W_COLON, k);
   }
+#ifdef CLOCK_12H
+  k = c.ampm + "|" + accentIdx;
+  if (need(W_AMPM, k) && wBegin(32, 18, C_BG))
+  {
+    text(wgt, c.ampm.c_str(), 0, 0, 14, C_DIM, C_BG);
+    wEnd(287 + dx, 84); // right of the minutes, level with the foot of the digits
+    done(W_AMPM, k);
+  }
+#endif
 
   k = c.date;
-  if (need(W_DATE, k) && wBegin(220, 18, C_BG))
+  if (need(W_DATE, k) && wBegin(240, 24, C_BG))
   {
-    text(wgt, c.date.c_str(), 110, 1, 12, C_DIM, C_BG, Align::TopCenter);
-    wEnd(50, 108);
+#ifdef DATE_LONG_US
+    text(wgt, c.date.c_str(), 120, 1, 15, C_DIM, C_BG, Align::TopCenter);
+#else
+    text(wgt, c.date.c_str(), 120, 3, 12, C_DIM, C_BG, Align::TopCenter);
+#endif
+    wEnd(40, 106);
     done(W_DATE, k);
   }
 
@@ -770,10 +982,7 @@ static void paintLoading(TFT_eSPI &d)
     d.drawArc(cx, cy, r, ri, a0, a0 + 11, c, C_BG, true);
   }
   text(d, "#", cx, cy - 27, 54, C_TEXT, C_BG, Align::TopCenter);
-  int wn = textW("NERD", 30), wm = textW("MINER", 30);
-  int x0 = cx - (wn + wm + 2) / 2;
-  text(d, "NERD", x0, 152, 30, C_TEXT, C_BG);
-  text(d, "MINER", x0 + wn + 2, 152, 30, cAcc, C_BG);
+  drawName(d, minerName(), 0, cx, 152, 300, 30, 14);
   text(d, CURRENT_VERSION, cx, 196, 12, C_DIM, C_BG, Align::TopCenter);
   text(d, "STARTING UP", cx, 216, 9, C_DIM, C_BG, Align::TopCenter);
 }
@@ -811,6 +1020,11 @@ static void paintChrome(TFT_eSPI &d, int scr)
   d.drawFastHLine(0, HDR_H, SCR_W, C_EDGE);
   switch (scr)
   {
+#ifdef DASH_SCREEN
+  case SCR_DASH:
+    chromeDash(d);
+    break;
+#endif
   case SCR_MINE:
     chromeMine(d);
     break;
@@ -855,8 +1069,17 @@ static MarketV lastMarket;
 static ClockV lastClock;
 static bool haveMine = false, haveMarket = false, haveClock = false;
 
+#ifdef DASH_SCREEN
+static DashV lastDash;
+static bool haveDash = false;
+#endif
+
 static void repaintCached(int scr)
 {
+#ifdef DASH_SCREEN
+  if (scr == SCR_DASH && haveDash)
+    paintDash(lastDash);
+#endif
   if (scr == SCR_MINE && haveMine)
     paintMine(lastMine);
   else if (scr == SCR_MARKET && haveMarket)
@@ -907,8 +1130,34 @@ static void saveUiPrefs()
 
 // -------------------------------------------------------------- live data --
 
+// First three cells of the strip on the MINE and MARKET screens.
+static void poolCells(StripV &s)
+{
+#ifdef NO_POOL_STATS_API
+  // A pool of one's own has no public stats API to ask: show what the miner
+  // itself knows about it (counted since boot).
+  const MinerStatus st = getMinerStatus();
+  s.l[0] = "ACCEPTED";
+  s.v[0] = commas(String(st.accepted));
+  s.l[1] = "REJECTED";
+  s.v[1] = commas(String(st.rejected));
+  s.l[2] = "POOL DIFF";
+  s.v[2] = String(st.poolDifficulty, 4);
+#else
+  s.l[0] = "WORKERS";
+  s.v[0] = String(pData.workersCount);
+  s.l[1] = "POOL RATE";
+  s.v[1] = pData.workersHash;
+  s.l[2] = "POOL BEST";
+  s.v[2] = pData.bestDifficulty;
+#endif
+}
+
 static void refreshPool()
 {
+#ifdef NO_POOL_STATS_API
+  return;
+#endif
   // Screen off: nobody sees the pool stats, and each fetch is an HTTPS request
   // that pauses the HW miner. The last values stay; the next draw with the
   // screen on fetches again if they are older than UPDATE_POOL_min.
@@ -980,12 +1229,7 @@ void esp32_2432S028R_MinerScreen(unsigned long mElapsed)
   m.total = data.totalMHashes;
   m.kh = kh;
   m.flash = millis() < shareFlashUntil;
-  m.strip.l[0] = "WORKERS";
-  m.strip.v[0] = String(pData.workersCount);
-  m.strip.l[1] = "POOL RATE";
-  m.strip.v[1] = pData.workersHash;
-  m.strip.l[2] = "POOL BEST";
-  m.strip.v[2] = pData.bestDifficulty;
+  poolCells(m.strip);
   m.strip.l[3] = "UPTIME";
   m.strip.v[3] = fmtUptime(data.timeMining);
   lastMine = m;
@@ -1012,12 +1256,7 @@ void esp32_2432S028R_MarketScreen(unsigned long mElapsed)
   m.net = data.globalHashRate.length() ? data.globalHashRate + " EH/s" : String("--");
   m.pct = (int)data.progressPercent;
   m.remaining = String(data.remainingBlocks.toInt());
-  m.strip.l[0] = "WORKERS";
-  m.strip.v[0] = String(pData.workersCount);
-  m.strip.l[1] = "POOL RATE";
-  m.strip.v[1] = pData.workersHash;
-  m.strip.l[2] = "POOL BEST";
-  m.strip.v[2] = pData.bestDifficulty;
+  poolCells(m.strip);
   m.strip.l[3] = "SHARES";
   m.strip.v[3] = commas(data.completedShares);
   lastMarket = m;
@@ -1026,6 +1265,62 @@ void esp32_2432S028R_MarketScreen(unsigned long mElapsed)
 
   logShare(data.completedShares, data.totalKHashes, data.currentHashRate);
 }
+
+#ifdef DASH_SCREEN
+void esp32_2432S028R_DashScreen(unsigned long mElapsed)
+{
+  if (restorePage > 0 && restorePage < currentDisplayDriver->num_cyclic_screens)
+  {
+    // First tick after boot: go straight to the page that was showing before.
+    int p = restorePage;
+    restorePage = 0;
+    currentDisplayDriver->current_cyclic_screen = p;
+    currentDisplayDriver->cyclic_screens[p](mElapsed);
+    return;
+  }
+  restorePage = 0;
+  mining_data data = getMiningData(mElapsed);
+  coin_data coin = getCoinData(mElapsed, false); // the hashrate is already in data: it must be sampled once a tick
+  const MinerStatus st = getMinerStatus();
+  uiLive = true;
+  ensureChrome(SCR_DASH);
+
+  const float kh = data.currentHashRate.toFloat();
+  noteHashrate(kh);
+  gaugeTarget = constrain(kh / G_MAX_KH, 0.0f, 1.0f);
+  if (st.accepted > lastShares && lastShares != 0)
+    shareFlashUntil = millis() + 1500;
+  lastShares = st.accepted;
+
+  DashV m;
+  m.hdr = liveHeader(data.currentTime);
+  m.hash = data.currentHashRate;
+  m.kh = kh;
+  m.price = fmtPrice(coin.btcPrice);
+  m.block = commas(coin.blockHeight);
+  m.fee = coin.halfHourFee.startsWith("0 ") ? String("--") : coin.halfHourFee;
+  const int mins = lastBlockMinutes();
+  m.lastBlock = mins < 0 ? String("--") : mins == 0 ? String("< 1 min") : String(mins) + " min";
+  m.pct = (int)coin.progressPercent;
+  m.remaining = String(coin.remainingBlocks.toInt());
+  dashLabels(m);
+  m.v[0] = String(data.valids);
+  m.v[1] = data.bestDiff;
+  m.v[2] = commas(String(st.accepted));
+  m.v[3] = commas(String(st.rejected));
+  m.v[4] = coin.globalHashRate.length() ? coin.globalHashRate + " EH/s" : String("--");
+  m.v[5] = String(st.poolDifficulty, 4);
+  m.v[6] = coin.netwrokDifficulty.length() ? coin.netwrokDifficulty : String("--");
+  m.v[7] = fmtUptime(data.timeMining);
+  m.found = String(data.valids).toInt() > 0;
+  m.flash = millis() < shareFlashUntil;
+  lastDash = m;
+  haveDash = true;
+  paintDash(m);
+
+  logShare(data.completedShares, data.totalKHashes, data.currentHashRate);
+}
+#endif
 
 void esp32_2432S028R_ClockScreen(unsigned long mElapsed)
 {
@@ -1040,6 +1335,11 @@ void esp32_2432S028R_ClockScreen(unsigned long mElapsed)
   c.hh = colon > 0 ? data.currentTime.substring(0, colon) : String("--");
   c.mm = colon > 0 ? data.currentTime.substring(colon + 1) : String("--");
   c.colon = (millis() / 1000) & 1;
+#ifdef CLOCK_12H
+  int h24, mi, se, dd, mo, yy;
+  if (getLocalClock(h24, mi, se, dd, mo, yy))
+    c.ampm = h24 >= 12 ? "PM" : "AM";
+#endif
   c.date = fmtDate(data.currentDate);
   c.price = fmtPrice(data.btcPrice);
   c.block = commas(data.blockHeight);
@@ -1178,7 +1478,7 @@ void esp32_2432S028R_AnimateCurrentScreen(unsigned long frame)
   if (!uiLive || uiScreen < 0)
     return;
   drawPulse(frame);
-  if (uiScreen == SCR_MINE && fabsf(gaugeTarget - gaugeShown) > 0.002f)
+  if (uiScreen == SCR_GAUGE && fabsf(gaugeTarget - gaugeShown) > 0.002f)
   {
     gaugeShown += (gaugeTarget - gaugeShown) * 0.3f; // ease toward the measured rate
     gaugeDraw(out(), gaugeShown);
@@ -1292,7 +1592,11 @@ void cydDumpScreens(void)
   shotOn = true;
 
   HdrV h;
+#ifdef CLOCK_12H
+  h.time = "9:47";
+#else
   h.time = "21:47";
+#endif
   h.ip = "192.168.100.100";
   h.bars = 3;
   h.status = NM_hashing;
@@ -1316,6 +1620,32 @@ void cydDumpScreens(void)
       dumpShot("setup");
     }
 
+#ifdef DASH_SCREEN
+    {
+      uiLive = true;
+      gaugeShown = gaugeTarget = 0.8255f;
+      uiScreen = -1;
+      ensureChrome(SCR_DASH);
+      DashV q;
+      q.hdr = h;
+      q.hash = "990.6";
+      q.kh = 990.6f;
+      q.price = "$97,412";
+      q.block = "912,345";
+      q.fee = "12 sat/vB";
+      q.lastBlock = "7 min";
+      q.pct = 47;
+      q.remaining = "111655";
+      dashLabels(q);
+      static const char *const vals[8] = {"0", "8.73M", "12,845", "3", "912 EH/s", "0.0032", "146.72T", "3d 07h"};
+      for (int i = 0; i < 8; i++)
+        q.v[i] = vals[i];
+      q.found = q.flash = false;
+      paintDash(q);
+      dumpShot(acc == 0 ? "dash" : "dash_alt");
+    }
+#endif
+
     // mine
     uiLive = true;
     gaugeShown = gaugeTarget = 0.84f;
@@ -1331,12 +1661,16 @@ void cydDumpScreens(void)
     m.total = "58213";
     m.kh = 672.4f;
     m.flash = acc == 1;
-    m.strip.l[0] = "WORKERS";
+    poolCells(m.strip); // the labels
+#ifdef NO_POOL_STATS_API
+    m.strip.v[0] = "12,845";
+    m.strip.v[1] = "3";
+    m.strip.v[2] = "0.0032";
+#else
     m.strip.v[0] = "3";
-    m.strip.l[1] = "POOL RATE";
     m.strip.v[1] = "1.92M";
-    m.strip.l[2] = "POOL BEST";
     m.strip.v[2] = "412.6M";
+#endif
     m.strip.l[3] = "UPTIME";
     m.strip.v[3] = "3d 07h";
     paintMine(m);
@@ -1367,7 +1701,12 @@ void cydDumpScreens(void)
     ensureChrome(SCR_CLOCK);
     ClockV c;
     c.hdr = h;
+#ifdef CLOCK_12H
+    c.hh = "9";
+    c.ampm = "PM";
+#else
     c.hh = "21";
+#endif
     c.mm = "47";
     c.colon = true;
     c.date = fmtDate("30/09/2026");
@@ -1386,7 +1725,11 @@ void cydDumpScreens(void)
 }
 #endif
 
+#ifdef DASH_SCREEN
+CyclicScreenFunction esp32_2432S028RCyclicScreens[] = {esp32_2432S028R_DashScreen, esp32_2432S028R_ClockScreen};
+#else
 CyclicScreenFunction esp32_2432S028RCyclicScreens[] = {esp32_2432S028R_MinerScreen, esp32_2432S028R_MarketScreen, esp32_2432S028R_ClockScreen};
+#endif
 
 DisplayDriver esp32_2432S028RDriver = {
     esp32_2432S028R_Init,

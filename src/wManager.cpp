@@ -9,6 +9,7 @@
 
 #include "wManager.h"
 #include "webConfig.h"
+#include "serialConfig.h"
 #include "monitor.h"
 #include "drivers/displays/display.h"
 #include "drivers/storage/SDCard.h"
@@ -137,9 +138,9 @@ void reset_configuration()
     ESP.restart();
 }
 
-void saveSettingsToFlash(TSettings *settings)
+bool saveSettingsToFlash(TSettings *settings)
 {
-    nvMem.saveConfig(settings);
+    return nvMem.saveConfig(settings);
 }
 
 void init_WifiManager()
@@ -192,6 +193,11 @@ void init_WifiManager()
     
     // Free the memory from SDCard class 
     SDCrd.terminate();
+
+#ifdef SERIAL_CONFIG
+    // Settings over the USB cable, also while the setup portal below waits
+    serialConfigSetupStart();
+#endif
     
     // Reset settings (only for development)
     //wm.resetSettings();
@@ -238,6 +244,8 @@ void init_WifiManager()
   snprintf(charZone, sizeof(charZone), "%d", Settings.Timezone);
 #ifdef AUTO_DST_EU
   WiFiManagerParameter time_text_box_num("TimeZone", "TimeZone: winter UTC offset (France 1), summer time is automatic", charZone, 3);
+#elif defined(AUTO_DST_US)
+  WiFiManagerParameter time_text_box_num("TimeZone", "TimeZone: Eastern -5, Central -6, Mountain -7, Pacific -8 (daylight saving is automatic)", charZone, 3);
 #else
   WiFiManagerParameter time_text_box_num("TimeZone", "TimeZone fromUTC (-12/+12)", charZone, 3);
 #endif

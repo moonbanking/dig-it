@@ -130,6 +130,12 @@ struct MinerStatus
   int8_t authorized;    // mining.authorize answer: -1 none yet, 0 refused, 1 accepted
 };
 MinerStatus getMinerStatus(void);
+#ifdef HW_SHA_OWNED
+// Hashes the hardware reported since boot and how many of them software did
+// not confirm (0 when healthy), and the mining loop in use.
+void hwShaHealth(const char *&loop, uint32_t &candidates, uint32_t &wrong);
+uint32_t hwShaIdleMs(void);
+#endif
 // mining.authorize answer for the current connection: -1 none yet, 0 the pool
 // refused the wallet/worker, 1 accepted (screens show a warning on 0).
 int8_t poolAuthorized(void);
