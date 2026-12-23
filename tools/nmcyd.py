@@ -173,13 +173,16 @@ def pool_host(value):
         raise ValueError("host:port of a plain Stratum pool (no TLS)")
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,127}", value):
         raise ValueError("a host name or an IP address")
+    if value == "localhost" or value.startswith("127."):
+        raise ValueError("the address the pool's computer has on your network, such as 192.168.1.10; "
+                         f"for the miner, {value} is the miner itself")
     return value
 
 
 # name: (key in the config file, parser, what it is)
 SETTINGS = {
     "wallet": ("btcString", wallet, "Bitcoin address that gets paid (some pools take address.workername: use worker=)"),
-    "pool": ("poolString", pool_host, "pool as host:port or host, for example public-pool.io:3333"),
+    "pool": ("poolString", pool_host, "your pool as host:port, for example 192.168.1.10:3333"),
     "pool_port": ("portNumber", number(1, 65535), "pool port, if not given with pool="),
     "pool_password": ("poolPassword", text(79), 'pool password, nearly always "x"'),
     "backup_pool": ("backupPoolString", pool_host, "used while the pool is down; host:port, or none"),
@@ -657,8 +660,8 @@ def cmd_configure(args):
     miner = Miner(find_port(args.port))
     info = miner.wait()
     before = miner.must("GET")["settings"]
-    if not info["configured"] and "btcString" not in changes:
-        raise Problem("First set-up: wallet= is needed, otherwise it mines for nobody. pool= too, unless public-pool.io is fine.")
+    if not info["configured"] and not {"btcString", "poolString"} <= changes.keys():
+        raise Problem("First set-up: both are needed, wallet= (who gets paid) and pool= (your own pool, such as 192.168.1.10:3333).")
     show_changes(before, changes)
     miner.save_settings(changes)
     check_saved(miner.must("GET")["settings"], changes)

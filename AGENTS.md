@@ -1,4 +1,4 @@
-# Setting up an NM-CYD miner: instructions for AI assistants
+# Setting up and running an NM-CYD miner: instructions for AI assistants
 
 You are helping someone install this firmware on their own miner and set it up.
 Everything is done with one script, `tools/nmcyd.py`: over the USB cable for the
@@ -6,6 +6,9 @@ installation, and over the network for later changes. There is no need to join t
 miner's setup Wi-Fi or to open a web page. Go through the
 steps in order. Each command says what to do next, and ends with `ERROR:` and
 exit code 1 when something needs attention.
+
+Is it running already, and the owner wants to know how it is doing or to change
+something? Go straight to "Changing something later, over the network".
 
 (Working on the code instead? See "For developers" at the end.)
 
@@ -25,6 +28,24 @@ exit code 1 when something needs attention.
   the board.
 - Be honest about the odds. This is about 1 MH/s: a lottery ticket that will almost
   certainly never find a block.
+
+## What it is for
+
+Mining on the owner's **own pool, fed by their own Bitcoin node**, both at home. The
+README describes the setup it is made for: a pruned Bitcoin Core and a self-hosted
+Public Pool. Ask first whether they have that running, and at which address.
+
+- *They do:* check from this computer that the pool answers on its port (3333 for
+  Public Pool) before you set up the miner. Use the address the pool's computer has on
+  the home network; `localhost` or `127.0.0.1` would be the miner itself. Its firewall has to
+  let the miner in.
+- *They don't:* offer to help with it first, following the README. It takes a computer
+  that stays on, about 25 GB of disk, and hours for the first sync. Installing
+  software and opening firewall ports there needs their agreement. The miner can be
+  installed meanwhile and pointed at the pool later.
+
+Don't point the miner at a public pool unless the owner asks for one. It should work,
+but it isn't tested.
 
 ## Which boards
 
@@ -92,14 +113,14 @@ Ask the owner for:
 | What | Setting | If they don't know |
 |---|---|---|
 | Bitcoin address for the reward | `wallet` | They need a wallet of their own; an exchange's deposit address can change |
-| Pool | `pool` | `public-pool.io:3333`, a solo pool: a block found is paid to their address |
+| Their own pool | `pool` | The home network address of the computer it runs on, with port 3333: `192.168.1.10:3333`. See "What it is for" |
 | Time zone | `timezone` | `eastern`, `central`, `mountain`, `pacific`, `alaska`, `hawaii`, or the winter UTC offset in whole hours |
 | Name on the screen | `name` | `Dig It` is the default |
 
 **If `flash` or `status` says a Wi-Fi network is saved**, no password is needed:
 
 ```
-python tools/nmcyd.py configure wallet=<address> pool=public-pool.io:3333 timezone=central name="Dig It"
+python tools/nmcyd.py configure wallet=<address> pool=192.168.1.10:3333 timezone=central name="Dig It"
 ```
 
 **If not**, the owner picks one of these, so that you never see the password:
@@ -170,7 +191,7 @@ keys are the ones `GET` returns. This is plain HTTP, for a network you trust.
 | Message | Meaning |
 |---|---|
 | `can't join the Wi-Fi network` | Wrong name or password, or a 5 GHz network. Set it again |
-| `the pool has not accepted it` | Address or port wrong, or a pool at home that isn't running or is behind a firewall |
+| `the pool has not accepted it` | The pool or the node isn't running, a firewall on that computer blocks port 3333, its address has changed, or the wallet address is refused |
 | `No answer from` an address | It has another address now, see its screen, or this computer is on another network |
 | `does not answer` | Another firmware, or it is not starting: `python tools/nmcyd.py log 20 --restart` |
 | `esptool failed` | Port in use, or a poor cable: try `--baud 115200` |
